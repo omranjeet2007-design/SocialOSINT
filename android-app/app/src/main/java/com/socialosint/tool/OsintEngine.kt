@@ -8,14 +8,21 @@ import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import com.google.i18n.phonenumbers.NumberParseException
 import com.google.i18n.phonenumbers.PhoneNumberUtil
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -81,9 +88,27 @@ data class CorrelationFinding(
     val detail: String
 )
 
-data class ExifResult(
+data class IpGeoResult(
+    val ip: String,
+    val country: String? = null,
+    val region: String? = null,
+    val city: String? = null,
+    val isp: String? = null,
+    val org: String? = null,
+    val asn: String? = null,
+    val latLon: String? = null,
+    val isPrivate: Boolean = false,
+    val error: String? = null
+)
+
+data class ImageAnalysisResult(
     val fileName: String,
-    val tags: Map<String, String> = emptyMap(),
+    val exifTags: Map<String, String> = emptyMap(),
+    val gpsLocation: String? = null,
+    val detectedLabels: List<String> = emptyList(),
+    val extractedText: String = "",
+    val detectedIps: List<String> = emptyList(),
+    val ipLocations: List<IpGeoResult> = emptyList(),
     val error: String? = null
 )
 
@@ -101,8 +126,9 @@ data class OsintReport(
     val correlations: List<CorrelationFinding> = emptyList(),
     val domainRecon: DomainReconResult? = null,
     val emailRecon: EmailReconResult? = null,
+    val ipRecon: IpGeoResult? = null,
     val phoneMetadata: PhoneMetadata? = null,
-    val exifResult: ExifResult? = null
+    val imageAnalysis: ImageAnalysisResult? = null
 )
 
 object OsintEngine {
@@ -477,33 +503,120 @@ object OsintEngine {
         }
     }
 
-    fun inspectImageExif(context: Context, uri: Uri): ExifResult {
-        return try {
-            val stream = context.contentResolver.openInputStream(uri)
-                ?: return ExifResult("Selected Image", error = "Unable to open image stream.")
-            stream.use { input ->
+    private val ipv4Regex = Regex("""\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b""")
+
+    private fun isPrivateIp(ip: String): Boolean {
+        val parts = ip.split(".").mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4) return false
+        return parts[0] == 10 ||
+            parts[0] == 127 ||
+            (parts[0] == 192 && parts[1] == 168) ||
+            (parts[0] == 172 && parts[1] in 16..31)
+    }
+
+    suspend fun lookupIpLocation(rawIp: String): IpGeoResult = withContext(Dispatchers.IO) {
+        val clean = rawIp.trim()
+        if (!ipv4Regex.matches(clean)) {
+            return@withContext IpGeoResult(clean, error = "Invalid IPv4 address")
+        }
+        if (isPrivateIp(clean)) {
+            return@withContext IpGeoResult(clean, isPrivate = true, org = "Private / Local Network IP")
+        }
+        val json = fetchJson("https://ipwho.is/${URLEncoder.encode(clean, "UTF-8")}")
+            ?: return@withContext IpGeoResult(clean, error = "Unable to reach IP geolocation API")
+        if (!json.optBoolean("success", true)) {
+            return@withContext IpGeoResult(clean, error = json.optString("message", "Lookup failed"))
+        }
+        val conn = json.optJSONObject("connection")
+        val lat = json.optDouble("latitude", Double.NaN)
+        val lon = json.optDouble("longitude", Double.NaN)
+        IpGeoResult(
+            ip = json.optString("ip", clean),
+            country = json.optString("country").takeIf { it.isNotEmpty() },
+            region = json.optString("region").takeIf { it.isNotEmpty() },
+            city = json.optString("city").takeIf { it.isNotEmpty() },
+            isp = conn?.optString("isp")?.takeIf { it.isNotEmpty() },
+            org = conn?.optString("org")?.takeIf { it.isNotEmpty() },
+            asn = conn?.optInt("asn", 0)?.takeIf { it > 0 }?.toString(),
+            latLon = if (!lat.isNaN() && !lon.isNaN()) "%.4f, %.4f".format(lat, lon) else null
+        )
+    }
+
+    private suspend fun reverseGeocode(lat: Double, lon: Double): String? = withContext(Dispatchers.IO) {
+        val url = "https://nominatim.openstreetmap.org/reverse?lat=$lat&lon=$lon&format=json"
+        fetchJson(url)?.optString("display_name")?.takeIf { it.isNotEmpty() && it != "null" }
+    }
+
+    private suspend fun recognizeTextOnDevice(image: InputImage): String = suspendCancellableCoroutine { cont ->
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        recognizer.process(image)
+            .addOnSuccessListener { result ->
+                if (cont.isActive) cont.resume(result.text.trim())
+            }
+            .addOnFailureListener {
+                if (cont.isActive) cont.resume("")
+            }
+    }
+
+    private suspend fun labelImageOnDevice(image: InputImage): List<String> = suspendCancellableCoroutine { cont ->
+        val labeler = ImageLabeling.getClient(ImageLabelerOptions.DEFAULT_OPTIONS)
+        labeler.process(image)
+            .addOnSuccessListener { labels ->
+                val formatted = labels.take(8).map { lbl ->
+                    val pct = (lbl.confidence * 100).toInt()
+                    "${lbl.text} ($pct%)"
+                }
+                if (cont.isActive) cont.resume(formatted)
+            }
+            .addOnFailureListener {
+                if (cont.isActive) cont.resume(emptyList())
+            }
+    }
+
+    suspend fun analyzeUploadedImage(context: Context, uri: Uri): ImageAnalysisResult = withContext(Dispatchers.IO) {
+        try {
+            val exifTags = linkedMapOf<String, String>()
+            var gpsLocation: String? = null
+
+            context.contentResolver.openInputStream(uri)?.use { input ->
                 val exif = ExifInterface(input)
-                val tags = linkedMapOf<String, String>()
-                val keys = listOf(
+                listOf(
                     ExifInterface.TAG_MAKE to "Camera Make",
                     ExifInterface.TAG_MODEL to "Camera Model",
                     ExifInterface.TAG_SOFTWARE to "Software",
                     ExifInterface.TAG_DATETIME_ORIGINAL to "Date Taken",
                     ExifInterface.TAG_IMAGE_WIDTH to "Width",
                     ExifInterface.TAG_IMAGE_LENGTH to "Height"
-                )
-                keys.forEach { (tag, label) ->
-                    val v = exif.getAttribute(tag)
-                    if (!v.isNullOrEmpty()) tags[label] = v
+                ).forEach { (tag, label) ->
+                    exif.getAttribute(tag)?.takeIf { it.isNotEmpty() }?.let { exifTags[label] = it }
                 }
                 val latLong = exif.latLong
                 if (latLong != null) {
-                    tags["GPS Coordinates"] = "%.5f, %.5f".format(latLong[0], latLong[1])
+                    exifTags["GPS Coordinates"] = "%.5f, %.5f".format(latLong[0], latLong[1])
+                    gpsLocation = reverseGeocode(latLong[0], latLong[1])
                 }
-                ExifResult(uri.lastPathSegment ?: "Image", tags)
             }
+
+            val inputImage = InputImage.fromFilePath(context, uri)
+            val labelsDeferred = async { labelImageOnDevice(inputImage) }
+            val textDeferred = async { recognizeTextOnDevice(inputImage) }
+
+            val labels = labelsDeferred.await()
+            val ocrText = textDeferred.await()
+            val ips = ipv4Regex.findAll(ocrText).map { it.value }.distinct().take(10).toList()
+            val ipLocations = ips.map { lookupIpLocation(it) }
+
+            ImageAnalysisResult(
+                fileName = uri.lastPathSegment ?: "Uploaded Image",
+                exifTags = exifTags,
+                gpsLocation = gpsLocation,
+                detectedLabels = labels,
+                extractedText = ocrText.take(600),
+                detectedIps = ips,
+                ipLocations = ipLocations
+            )
         } catch (e: Exception) {
-            ExifResult("Selected Image", error = e.message ?: "Failed to read EXIF.")
+            ImageAnalysisResult("Uploaded Image", error = e.message ?: "Failed to analyze image.")
         }
     }
 
@@ -596,11 +709,26 @@ object OsintEngine {
                 put("error", ph.error)
             })
         }
-        report.exifResult?.let { ex ->
-            root.put("image_exif", JSONObject().apply {
-                put("file", ex.fileName)
-                put("tags", JSONObject(ex.tags))
-                put("error", ex.error)
+        report.ipRecon?.let { ip ->
+            root.put("ip_recon", JSONObject().apply {
+                put("ip", ip.ip)
+                put("country", ip.country)
+                put("region", ip.region)
+                put("city", ip.city)
+                put("isp", ip.isp)
+                put("org", ip.org)
+                put("asn", ip.asn)
+                put("error", ip.error)
+            })
+        }
+        report.imageAnalysis?.let { img ->
+            root.put("image_analysis", JSONObject().apply {
+                put("file", img.fileName)
+                put("gps_location", img.gpsLocation)
+                put("labels", JSONArray(img.detectedLabels))
+                put("detected_ips", JSONArray(img.detectedIps))
+                put("exif", JSONObject(img.exifTags))
+                put("error", img.error)
             })
         }
         return root.toString(2)

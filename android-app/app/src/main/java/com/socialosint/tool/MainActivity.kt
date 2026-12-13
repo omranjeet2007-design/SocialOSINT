@@ -139,6 +139,7 @@ fun OsintScreen() {
     var phoneInput by remember { mutableStateOf("") }
     var domainInput by remember { mutableStateOf("") }
     var emailInput by remember { mutableStateOf("") }
+    var ipInput by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     var usePermutations by remember { mutableStateOf(false) }
     var foundOnly by remember { mutableStateOf(false) }
@@ -156,8 +157,12 @@ fun OsintScreen() {
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
-            val exif = OsintEngine.inspectImageExif(context, uri)
-            report = (report ?: OsintReport(targetLabel = exif.fileName)).copy(exifResult = exif)
+            isRunning = true
+            scope.launch {
+                val analysis = OsintEngine.analyzeUploadedImage(context, uri)
+                report = (report ?: OsintReport(targetLabel = analysis.fileName)).copy(imageAnalysis = analysis)
+                isRunning = false
+            }
         }
     }
 
@@ -315,6 +320,7 @@ fun OsintScreen() {
                         OsintField(usernameInput, { usernameInput = it }, "Username / Handle", "e.g. octocat")
                         OsintField(domainInput, { domainInput = it }, "Domain (DNS / RDAP / crt.sh)", "e.g. example.com")
                         OsintField(emailInput, { emailInput = it }, "Email (Gravatar / MX)", "e.g. user@example.com")
+                        OsintField(ipInput, { ipInput = it }, "IPv4 Address (Geo / ASN)", "e.g. 8.8.8.8")
                         OsintField(phoneInput, { phoneInput = it }, "Phone Number (E.164)", "e.g. +919876543210")
 
                         Row(
@@ -355,7 +361,8 @@ fun OsintScreen() {
                                     val p = phoneInput.trim()
                                     val d = domainInput.trim()
                                     val e = emailInput.trim()
-                                    if (u.isEmpty() && p.isEmpty() && d.isEmpty() && e.isEmpty()) return@Button
+                                    val ip = ipInput.trim()
+                                    if (u.isEmpty() && p.isEmpty() && d.isEmpty() && e.isEmpty() && ip.isEmpty()) return@Button
 
                                     isRunning = true
                                     scope.launch {
@@ -368,9 +375,10 @@ fun OsintScreen() {
                                         val corrs = OsintEngine.computeCorrelations(matches, enrichments)
                                         val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
                                         val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e) else null
+                                        val ipRes = if (ip.isNotEmpty()) OsintEngine.lookupIpLocation(ip) else null
                                         val phoneRes = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
 
-                                        val label = listOf(u, d, e, p).filter { it.isNotEmpty() }.joinToString(" | ")
+                                        val label = listOf(u, d, e, ip, p).filter { it.isNotEmpty() }.joinToString(" | ")
                                         val newReport = OsintReport(
                                             targetLabel = label,
                                             usernameMatches = matches,
@@ -378,6 +386,7 @@ fun OsintScreen() {
                                             correlations = corrs,
                                             domainRecon = domRes,
                                             emailRecon = emailRes,
+                                            ipRecon = ipRes,
                                             phoneMetadata = phoneRes
                                         )
                                         report = newReport
@@ -389,7 +398,7 @@ fun OsintScreen() {
                                         isRunning = false
                                     }
                                 },
-                                enabled = !isRunning && listOf(usernameInput, phoneInput, domainInput, emailInput).any { it.isNotBlank() },
+                                enabled = !isRunning && listOf(usernameInput, phoneInput, domainInput, emailInput, ipInput).any { it.isNotBlank() },
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
                             ) {
@@ -405,22 +414,69 @@ fun OsintScreen() {
                             }
 
                             OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
-                                Icon(Icons.Default.Image, contentDescription = "Inspect EXIF", tint = AccentBlue)
+                                Icon(Icons.Default.Image, contentDescription = "Analyze Photo", tint = AccentBlue)
                                 Spacer(Modifier.width(4.dp))
-                                Text("EXIF", color = AccentBlue)
+                                Text("Photo AI", color = AccentBlue)
                             }
                         }
                     }
                 }
             }
 
-            report?.exifResult?.let { ex ->
+            report?.imageAnalysis?.let { img ->
                 item {
-                    SectionHeader("Local Image EXIF (${ex.fileName})")
+                    SectionHeader("Photo Intelligence (${img.fileName})")
                     InfoCard {
-                        if (ex.error != null) Text(ex.error, color = ErrorRed)
-                        else if (ex.tags.isEmpty()) Text("No EXIF metadata embedded in this image.", color = MutedText)
-                        else ex.tags.forEach { (k, v) -> KeyValueRow(k, v) }
+                        if (img.error != null) {
+                            Text(img.error, color = ErrorRed)
+                        } else {
+                            if (img.detectedLabels.isNotEmpty()) {
+                                KeyValueRow("What's in Image", img.detectedLabels.joinToString(", "))
+                            } else {
+                                KeyValueRow("What's in Image", "No objects/scenes detected")
+                            }
+                            img.gpsLocation?.let { KeyValueRow("Possible Location (GPS)", it) }
+                            if (img.exifTags.isNotEmpty()) {
+                                img.exifTags.forEach { (k, v) -> KeyValueRow("EXIF $k", v) }
+                            } else {
+                                Text("No EXIF metadata embedded.", color = MutedText, fontSize = 12.sp)
+                            }
+                            if (img.ipLocations.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text("IPs Found in Image:", color = FoundGreen, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                img.ipLocations.forEach { ipGeo ->
+                                    if (ipGeo.error != null) {
+                                        Text("${ipGeo.ip}: ${ipGeo.error}", color = ErrorRed, fontSize = 12.sp)
+                                    } else if (ipGeo.isPrivate) {
+                                        Text("${ipGeo.ip}: Private / Local Network IP", color = MutedText, fontSize = 12.sp)
+                                    } else {
+                                        val loc = listOfNotNull(ipGeo.city, ipGeo.region, ipGeo.country).joinToString(", ")
+                                        Text("${ipGeo.ip} -> $loc (${ipGeo.isp ?: ipGeo.org ?: "Unknown ISP"})", color = FoundGreen, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            if (img.extractedText.isNotEmpty()) {
+                                Spacer(Modifier.height(4.dp))
+                                Text("OCR Text: ${img.extractedText}", color = MutedText, fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            report?.ipRecon?.let { ip ->
+                item {
+                    SectionHeader("IP Geolocation (${ip.ip})")
+                    InfoCard {
+                        if (ip.error != null) Text(ip.error, color = ErrorRed)
+                        else if (ip.isPrivate) KeyValueRow("Type", "Private / Local Network IP")
+                        else {
+                            KeyValueRow("Location", listOfNotNull(ip.city, ip.region, ip.country).joinToString(", "))
+                            ip.isp?.let { KeyValueRow("ISP", it) }
+                            ip.org?.let { KeyValueRow("Org", it) }
+                            ip.asn?.let { KeyValueRow("ASN", "AS$it") }
+                            ip.latLon?.let { KeyValueRow("Coordinates", it) }
+                        }
                     }
                 }
             }

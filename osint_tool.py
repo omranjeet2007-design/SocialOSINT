@@ -202,6 +202,7 @@ BUILTIN_SITES = {
 }
 
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 
 
 def load_sites(sites_path: str | None, category: str | None = None) -> dict:
@@ -711,8 +712,66 @@ async def run_email_recon(
     return result
 
 
+def _dms_to_decimal(dms, ref: str) -> float | None:
+    try:
+        deg = float(dms[0])
+        minutes = float(dms[1])
+        sec = float(dms[2])
+        val = deg + (minutes / 60.0) + (sec / 3600.0)
+        if ref in ("S", "W"):
+            val = -val
+        return round(val, 6)
+    except Exception:
+        return None
+
+
+async def run_ip_recon(ip: str, timeout: int, proxy: str | None = None) -> dict:
+    """Query public IP geolocation and ASN metadata via ipwho.is."""
+    clean = ip.strip()
+    if not IPV4_RE.fullmatch(clean):
+        return {"error": f"Invalid IPv4 address: {ip}"}
+    url = f"https://ipwho.is/{quote_plus(clean)}"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout), proxy=proxy) as resp:
+                if resp.status != 200:
+                    return {"error": f"IP lookup failed (HTTP {resp.status})"}
+                data = await resp.json()
+                if not data.get("success", True):
+                    return {"error": data.get("message", "IP lookup failed")}
+                conn = data.get("connection") or {}
+                return {
+                    "ip": data.get("ip"),
+                    "country": data.get("country"),
+                    "region": data.get("region"),
+                    "city": data.get("city"),
+                    "latitude": data.get("latitude"),
+                    "longitude": data.get("longitude"),
+                    "isp": conn.get("isp"),
+                    "org": conn.get("org"),
+                    "asn": conn.get("asn"),
+                }
+    except Exception as exc:
+        return {"error": str(exc)}
+
+
+async def reverse_geocode(lat: float, lon: float, timeout: int, proxy: str | None = None) -> str | None:
+    """Reverse-geocode GPS coordinates to a human-readable location via OpenStreetMap Nominatim."""
+    url = f"https://nominatim.openstreetmap.org/reverse?lat={lat}&lon={lon}&format=json"
+    headers = {"User-Agent": "SocialOsintTool-PublicRecon/2.0"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout), proxy=proxy) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                return data.get("display_name")
+    except Exception:
+        return None
+
+
 def inspect_image_exif(image_path: str) -> dict:
-    """Inspect local image EXIF metadata (camera, software, timestamps, GPS if present)."""
+    """Inspect local image EXIF metadata (camera, software, timestamps, GPS coordinates)."""
     if not os.path.exists(image_path):
         return {"error": f"File not found: {image_path}"}
 
@@ -736,7 +795,13 @@ def inspect_image_exif(image_path: str) -> dict:
 
             gps_ifd = raw_exif.get_ifd(0x8825)
             if gps_ifd:
-                info["exif"]["GPS_Present"] = "Yes (embedded GPS tags detected)"
+                lat = _dms_to_decimal(gps_ifd.get(2), str(gps_ifd.get(1, "N")))
+                lon = _dms_to_decimal(gps_ifd.get(4), str(gps_ifd.get(3, "E")))
+                if lat is not None and lon is not None:
+                    info["gps"] = {"lat": lat, "lon": lon}
+                    info["exif"]["GPS_Coordinates"] = f"{lat}, {lon}"
+                else:
+                    info["exif"]["GPS_Present"] = "Yes (embedded GPS tags detected)"
             return info
     except Exception as exc:
         return {"error": f"Unable to read image: {exc}"}
@@ -944,9 +1009,24 @@ def render_console_report(report: dict) -> None:
             ex_table.add_row("File", f"{exif['file']} ({exif['format']}, {exif['size']})")
             if exif.get("note"):
                 ex_table.add_row("Note", exif["note"])
+            if exif.get("estimated_location"):
+                ex_table.add_row("GPS Location", exif["estimated_location"])
             for k, v in exif.get("exif", {}).items():
                 ex_table.add_row(k, str(v))
         console.print(ex_table)
+
+    ip_r = report.get("ip_recon")
+    if ip_r:
+        ip_table = Table(title="IP Geolocation & ASN Recon")
+        ip_table.add_column("Field", style="cyan")
+        ip_table.add_column("Value")
+        if "error" in ip_r:
+            ip_table.add_row("Error", f"[red]{ip_r['error']}[/red]")
+        else:
+            for k, v in ip_r.items():
+                if v not in (None, ""):
+                    ip_table.add_row(k, str(v))
+        console.print(ip_table)
 
     dorks = report.get("google_dorks", [])
     if dorks:
@@ -1084,6 +1164,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-p", "--phone", help="Target phone number in E.164 format (e.g., +919876543210)")
     parser.add_argument("-d", "--domain", help="Target domain for DNS/RDAP/crt.sh recon (e.g., example.com)")
     parser.add_argument("-e", "--email", help="Target email for Gravatar/MX/optional HIBP recon")
+    parser.add_argument("-i", "--ip", help="Target IPv4 address for geolocation and ASN recon")
     parser.add_argument("--image", help="Local image path to inspect EXIF metadata")
     parser.add_argument("--category", choices=["Social", "Developer", "Creator", "Gaming"], help="Filter platforms by category")
     parser.add_argument("-s", "--sites", default=None, help="Optional external sites.json file to override built-in list")
@@ -1100,8 +1181,8 @@ def parse_args() -> argparse.Namespace:
 
 
 async def async_main(args: argparse.Namespace) -> None:
-    if not any([args.username, args.phone, args.domain, args.email, args.image]):
-        console.print("[red]Provide at least one target (-u, -p, -d, -e, or --image). Use --help for options.[/red]")
+    if not any([args.username, args.phone, args.domain, args.email, args.ip, args.image]):
+        console.print("[red]Provide at least one target (-u, -p, -d, -e, -i, or --image). Use --help for options.[/red]")
         return
 
     report: dict = {
@@ -1111,6 +1192,7 @@ async def async_main(args: argparse.Namespace) -> None:
         "correlations": [],
         "domain_recon": None,
         "email_recon": None,
+        "ip_recon": None,
         "image_exif": None,
         "google_dorks": [],
         "phone_recon": {},
@@ -1146,10 +1228,20 @@ async def async_main(args: argparse.Namespace) -> None:
         console.print(f"[cyan]Running public email recon for {args.email}...[/cyan]")
         report["email_recon"] = await run_email_recon(args.email, args.timeout, hibp_key=args.hibp_key, proxy=args.proxy)
 
+    if args.ip:
+        target_parts.append(args.ip)
+        console.print(f"[cyan]Running public IP geolocation & ASN recon for {args.ip}...[/cyan]")
+        report["ip_recon"] = await run_ip_recon(args.ip, args.timeout, proxy=args.proxy)
+
     if args.image:
         target_parts.append(os.path.basename(args.image))
         console.print(f"[cyan]Inspecting local image EXIF for {args.image}...[/cyan]")
-        report["image_exif"] = inspect_image_exif(args.image)
+        exif_data = inspect_image_exif(args.image)
+        if exif_data.get("gps"):
+            loc = await reverse_geocode(exif_data["gps"]["lat"], exif_data["gps"]["lon"], args.timeout, proxy=args.proxy)
+            if loc:
+                exif_data["estimated_location"] = loc
+        report["image_exif"] = exif_data
 
     if args.phone:
         target_parts.append(args.phone)
