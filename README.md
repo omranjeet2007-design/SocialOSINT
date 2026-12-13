@@ -1,58 +1,50 @@
 # SocialOsintTool
 
-A lightweight, **public-data-only** OSINT reconnaissance project with both a **Python CLI** and a **native Android (Kotlin + Jetpack Compose) app**.
+A **public-data-only** OSINT reconnaissance project with both a **Python CLI** and a **native Android (Kotlin + Jetpack Compose) app**.
 
 ---
 
 ## Project Structure
 
-- `osint_tool.py` — Python CLI for public username recon, GitHub public profile enrichment, Google Custom Search dorks, phone number metadata, and JSON/HTML report generation (`reports/`).
-- `requirements.txt` — Python dependencies (`aiohttp`, `beautifulsoup4`, `phonenumbers`, `rich`).
+- `osint_tool.py` — Python CLI for username, domain, email, phone, and local image EXIF recon, plus Rich tables and JSON/HTML report generation (`reports/`).
+- `requirements.txt` — Python dependencies (`aiohttp`, `beautifulsoup4`, `phonenumbers`, `pillow`, `rich`).
 - `android-app/` — Native Android (Kotlin + Jetpack Compose, Material 3) app project:
-  - `app/src/main/java/com/socialosint/tool/OsintEngine.kt` — Coroutines + OkHttp + Jsoup + `libphonenumber` engine.
-  - `app/src/main/java/com/socialosint/tool/MainActivity.kt` — Mobile UI with username/phone inputs, `FOUND`-only filter, tap-to-open links, and JSON share sheet.
-- `.github/workflows/build-apk.yml` — GitHub Actions workflow that builds `app-debug.apk` in the cloud using JDK 17 and Gradle 8.7.
+  - `app/src/main/java/com/socialosint/tool/OsintEngine.kt` — Coroutines + OkHttp + Jsoup + `libphonenumber` + `ExifInterface` engine.
+  - `app/src/main/java/com/socialosint/tool/MainActivity.kt` — Mobile UI with category chips, scan history, EXIF picker, and JSON/HTML share actions.
+- `.github/workflows/build-apk.yml` — GitHub Actions workflow that compiles `app-debug.apk` in the cloud using JDK 17 and Gradle 8.7.
 
 ---
 
-## Supported Platforms (12 Built-In)
+## Supported Platforms (24 Built-In)
 
-Both `BUILTIN_SITES` (`osint_tool.py`) and `sites` (`OsintEngine.kt`) check:
+| Category | Platforms |
+| --- | --- |
+| **Social (5)** | Instagram, Snapchat, Reddit, Bluesky, Pinterest |
+| **Developer (11)** | GitHub, GitLab, Dev.to, Keybase, PyPI, npm, DockerHub, CodePen, Kaggle, HuggingFace, HackerNews |
+| **Creator (6)** | Medium, Linktree, Behance, Dribbble, SoundCloud, Patreon |
+| **Gaming (2)** | Steam, Twitch |
 
-| Platform | URL Pattern | Detection Notes |
-| --- | --- | --- |
-| **Instagram** | `https://www.instagram.com/{}/` | Flags `/accounts/login` redirects as `NOT_FOUND (Login Redirect)` |
-| **Snapchat** | `https://www.snapchat.com/add/{}` | HTTP status check |
-| **GitHub** | `https://github.com/{}` | HTTP status check + public REST API enrichment |
-| **Reddit** | `https://www.reddit.com/user/{}` | Checks `"Sorry, nobody on Reddit goes by that name."` & `/login` redirect |
-| **GitLab** | `https://gitlab.com/{}` | Flags `/users/sign_in` redirects |
-| **Steam** | `https://steamcommunity.com/id/{}` | Checks `"The specified profile could not be found."` |
-| **Dev.to** | `https://dev.to/{}` | HTTP status check |
-| **Keybase** | `https://keybase.io/{}` | HTTP status check |
-| **PyPI** | `https://pypi.org/user/{}/` | HTTP status check |
-| **HackerNews** | `https://news.ycombinator.com/user?id={}` | Checks `"No such user."` |
-| **Medium** | `https://medium.com/@{}` | HTTP status check |
-| **Linktree** | `https://linktr.ee/{}` | HTTP status check |
-
-> In the Python CLI, you can pass a custom `sites.json` file with `-s` / `--sites` to override or expand this list.
+> In the Python CLI, pass `-s sites.json` to use a custom site list or `--category` to filter by category.
 
 ---
 
 ## What It Can Do
 
-- **Public Username Recon**: Concurrently checks if a handle exists across the 12 platforms above, with `Retry-After` backoff on `429`/`503` responses.
-- **Handle Permutations** (`--permutations` / Android toggle): Checks `<user>`, `<user>_`, `_<user>`, `<user>.dev`, and `the<user>`.
-- **Public Metadata & Link Extraction**: Extracts OpenGraph tags (`og:title`, `og:description`, etc.), page titles, `rel="me"` links, and explicit `mailto:` links from found public pages.
-- **GitHub Public Profile Enrichment**: Queries `https://api.github.com/users/{username}` for publicly listed `name`, `bio`, `company`, `location`, `blog`, `twitter_username`, `email`, `public_repos`, and `followers`.
-- **Phone Number Metadata**: Validates E.164 phone numbers (e.g., `+919876543210`) and extracts international format, country/region, line type (Mobile, Fixed Line, VoIP, Toll-Free), and—in the Python CLI—carrier and timezones.
-- **Google Custom Search Dorks** *(Python CLI only, requires `GOOGLE_API_KEY` and `GOOGLE_CX`)*: Searches publicly indexed mentions across LinkedIn, X/Twitter, Instagram, Snapchat, Reddit, and Pastebin.
-- **Report Export**: Saves timestamped `.json` and `.html` reports in `reports/` (CLI) or shares JSON via Android's share sheet (Android app).
+- **Public Username Recon**: Concurrently checks handles across 24 platforms with `Retry-After` backoff on `429`/`503` and optional handle permutations (`<user>`, `<user>_`, `_<user>`, `<user>.dev`, `the<user>`).
+- **Public API Enrichments**: Queries unauthenticated public APIs for **GitHub**, **Keybase** (verified public proofs), **Reddit** (`about.json`), **Bluesky**, and **Dev.to**.
+- **Cross-Link Correlations**: Flags `HIGH` / `MEDIUM` confidence links when profiles reference each other (e.g., Keybase verified proofs, shared websites, `rel="me"` backlinks).
+- **Domain Recon (`-d` / Android Domain field)**: DNS `A`/`MX`/`TXT` via Google DoH, RDAP registration/expiration dates, and `crt.sh` Certificate Transparency subdomains.
+- **Email Public Recon (`-e` / Android Email field)**: Gravatar SHA-256 public profile lookup, MX mail provider detection (Google Workspace, Microsoft 365, Proton, etc.), and optional Have I Been Pwned check in the CLI (`--hibp-key` or `HIBP_API_KEY`).
+- **Phone Number Metadata (`-p` / Android Phone field)**: E.164 validation, international format, country/region, line type (Mobile/Fixed/VoIP/Toll-Free), plus carrier and timezones in the Python CLI.
+- **Local Image EXIF Inspector (`--image` / Android EXIF button)**: Inspects camera make/model, software, timestamps, and embedded GPS coordinates on local images.
+- **Google Custom Search Dorks** *(CLI only, requires `GOOGLE_API_KEY` & `GOOGLE_CX`)* and **Proxy Support** (`--proxy`).
+- **Scan History & Exports**: Saves timestamped JSON/HTML reports in `reports/` (CLI) or stores local scan history and shares JSON/HTML summaries (Android).
 
 ---
 
 ## What It Cannot Do
 
-- **No Private Contact Discovery**: Cannot uncover private phone numbers or private email addresses from a username (only what is explicitly published on a public page or public GitHub profile).
+- **No Private Contact Discovery**: Cannot uncover private phone numbers or private email addresses from a username.
 - **No Device / Hardware / IP Tracking**: Cannot determine what phone, OS, or device an account is running on.
 - **No Login-Wall or Private-Account Bypass**: Cannot view private profiles, scrape behind login walls, or bypass CAPTCHAs/anti-bot protections.
 - **No Breach Dumps or Account-Recovery Enumeration**: Does not query leaked credential databases or probe password-reset endpoints.
@@ -64,13 +56,10 @@ Both `BUILTIN_SITES` (`osint_tool.py`) and `sites` (`OsintEngine.kt`) check:
 ### Python CLI
 ```powershell
 pip install -r requirements.txt
-python osint_tool.py -u example_handle --permutations
-python osint_tool.py -p +919876543210
+python osint_tool.py -u octocat --permutations
+python osint_tool.py -d example.com -e user@example.com
+python osint_tool.py -p +919876543210 --image photo.jpg
 ```
-
-Optional environment variables for Google Custom Search dorking:
-- `GOOGLE_API_KEY`
-- `GOOGLE_CX`
 
 ### Building the Android APK (GitHub Actions)
 1. Push this repository to GitHub (`main` or `master` branch).

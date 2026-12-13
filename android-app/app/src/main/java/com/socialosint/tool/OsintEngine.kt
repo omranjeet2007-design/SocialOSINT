@@ -1,5 +1,8 @@
 package com.socialosint.tool
 
+import android.content.Context
+import android.net.Uri
+import androidx.exifinterface.media.ExifInterface
 import com.google.i18n.phonenumbers.NumberParseException
 import com.google.i18n.phonenumbers.PhoneNumberUtil
 import kotlinx.coroutines.Dispatchers
@@ -16,12 +19,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class SiteRule(
     val name: String,
     val urlTemplate: String,
+    val category: String,
     val errorText: String? = null,
     val redirectContains: String? = null
 )
@@ -29,24 +34,34 @@ data class SiteRule(
 data class UsernameMatch(
     val handle: String,
     val platform: String,
+    val category: String,
     val status: String,
     val finalUrl: String,
     val isFound: Boolean,
     val metadata: Map<String, String> = emptyMap()
 )
 
-data class GitHubPublicProfile(
-    val login: String,
-    val name: String?,
-    val bio: String?,
-    val company: String?,
-    val location: String?,
-    val blog: String?,
-    val twitterUsername: String?,
-    val email: String?,
-    val publicRepos: Int,
-    val followers: Int,
-    val htmlUrl: String
+data class PublicEnrichmentItem(
+    val source: String,
+    val fields: Map<String, String>
+)
+
+data class DomainReconResult(
+    val domain: String,
+    val dnsA: List<String> = emptyList(),
+    val dnsMx: List<String> = emptyList(),
+    val rdapSummary: Map<String, String> = emptyMap(),
+    val subdomains: List<String> = emptyList()
+)
+
+data class EmailReconResult(
+    val email: String? = null,
+    val mailProvider: String? = null,
+    val gravatarName: String? = null,
+    val gravatarBio: String? = null,
+    val gravatarLocation: String? = null,
+    val gravatarUrl: String? = null,
+    val error: String? = null
 )
 
 data class PhoneMetadata(
@@ -58,10 +73,26 @@ data class PhoneMetadata(
     val error: String? = null
 )
 
+data class CorrelationFinding(
+    val confidence: String,
+    val detail: String
+)
+
+data class ExifResult(
+    val fileName: String,
+    val tags: Map<String, String> = emptyMap(),
+    val error: String? = null
+)
+
 data class OsintReport(
+    val targetLabel: String,
     val usernameMatches: List<UsernameMatch> = emptyList(),
-    val githubProfile: GitHubPublicProfile? = null,
-    val phoneMetadata: PhoneMetadata? = null
+    val enrichments: List<PublicEnrichmentItem> = emptyList(),
+    val correlations: List<CorrelationFinding> = emptyList(),
+    val domainRecon: DomainReconResult? = null,
+    val emailRecon: EmailReconResult? = null,
+    val phoneMetadata: PhoneMetadata? = null,
+    val exifResult: ExifResult? = null
 )
 
 object OsintEngine {
@@ -71,24 +102,38 @@ object OsintEngine {
         "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0"
     )
 
+    val categories = listOf("All", "Social", "Developer", "Creator", "Gaming")
+
     private val sites = listOf(
-        SiteRule("Instagram", "https://www.instagram.com/{}/", redirectContains = "/accounts/login"),
-        SiteRule("Snapchat", "https://www.snapchat.com/add/{}"),
-        SiteRule("GitHub", "https://github.com/{}"),
-        SiteRule("Reddit", "https://www.reddit.com/user/{}", errorText = "Sorry, nobody on Reddit goes by that name.", redirectContains = "/login"),
-        SiteRule("GitLab", "https://gitlab.com/{}", redirectContains = "/users/sign_in"),
-        SiteRule("Steam", "https://steamcommunity.com/id/{}", errorText = "The specified profile could not be found."),
-        SiteRule("Dev.to", "https://dev.to/{}"),
-        SiteRule("Keybase", "https://keybase.io/{}"),
-        SiteRule("PyPI", "https://pypi.org/user/{}/"),
-        SiteRule("HackerNews", "https://news.ycombinator.com/user?id={}", errorText = "No such user."),
-        SiteRule("Medium", "https://medium.com/@{}"),
-        SiteRule("Linktree", "https://linktr.ee/{}")
+        SiteRule("Instagram", "https://www.instagram.com/{}/", "Social", redirectContains = "/accounts/login"),
+        SiteRule("Snapchat", "https://www.snapchat.com/add/{}", "Social"),
+        SiteRule("Reddit", "https://www.reddit.com/user/{}", "Social", errorText = "Sorry, nobody on Reddit goes by that name.", redirectContains = "/login"),
+        SiteRule("Bluesky", "https://bsky.app/profile/{}.bsky.social", "Social"),
+        SiteRule("Pinterest", "https://www.pinterest.com/{}/", "Social"),
+        SiteRule("GitHub", "https://github.com/{}", "Developer"),
+        SiteRule("GitLab", "https://gitlab.com/{}", "Developer", redirectContains = "/users/sign_in"),
+        SiteRule("Dev.to", "https://dev.to/{}", "Developer"),
+        SiteRule("Keybase", "https://keybase.io/{}", "Developer"),
+        SiteRule("PyPI", "https://pypi.org/user/{}/", "Developer"),
+        SiteRule("npm", "https://www.npmjs.com/~{}", "Developer"),
+        SiteRule("DockerHub", "https://hub.docker.com/u/{}", "Developer"),
+        SiteRule("CodePen", "https://codepen.io/{}", "Developer"),
+        SiteRule("Kaggle", "https://www.kaggle.com/{}", "Developer"),
+        SiteRule("HuggingFace", "https://huggingface.co/{}", "Developer"),
+        SiteRule("HackerNews", "https://news.ycombinator.com/user?id={}", "Developer", errorText = "No such user."),
+        SiteRule("Medium", "https://medium.com/@{}", "Creator"),
+        SiteRule("Linktree", "https://linktr.ee/{}", "Creator"),
+        SiteRule("Behance", "https://www.behance.net/{}", "Creator"),
+        SiteRule("Dribbble", "https://dribbble.com/{}", "Creator"),
+        SiteRule("SoundCloud", "https://soundcloud.com/{}", "Creator"),
+        SiteRule("Patreon", "https://www.patreon.com/{}", "Creator"),
+        SiteRule("Steam", "https://steamcommunity.com/id/{}", "Gaming", errorText = "The specified profile could not be found."),
+        SiteRule("Twitch", "https://www.twitch.tv/{}", "Gaming")
     )
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
@@ -101,15 +146,15 @@ object OsintEngine {
 
     suspend fun runUsernameRecon(
         handles: List<String>,
+        selectedCategory: String = "All",
         extractMeta: Boolean = true,
         concurrency: Int = 6
     ): List<UsernameMatch> = coroutineScope {
+        val activeSites = if (selectedCategory == "All") sites else sites.filter { it.category == selectedCategory }
         val semaphore = Semaphore(concurrency)
         handles.flatMap { handle ->
-            val encoded = withContext(Dispatchers.IO) {
-                URLEncoder.encode(handle, "UTF-8")
-            }
-            sites.map { site ->
+            val encoded = withContext(Dispatchers.IO) { URLEncoder.encode(handle, "UTF-8") }
+            activeSites.map { site ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         checkSite(handle, encoded, site, extractMeta)
@@ -148,13 +193,7 @@ object OsintEngine {
                     }
 
                     if (site.redirectContains != null && finalUrl.contains(site.redirectContains)) {
-                        return UsernameMatch(
-                            handle = handle,
-                            platform = site.name,
-                            status = "NOT_FOUND (Login Redirect)",
-                            finalUrl = finalUrl,
-                            isFound = false
-                        )
+                        return UsernameMatch(handle, site.name, site.category, "NOT_FOUND (Login Redirect)", finalUrl, false)
                     }
 
                     val body = resp.body?.string().orEmpty()
@@ -164,6 +203,7 @@ object OsintEngine {
                     return UsernameMatch(
                         handle = handle,
                         platform = site.name,
+                        category = site.category,
                         status = if (found) "FOUND" else "NOT_FOUND ($code)",
                         finalUrl = finalUrl,
                         isFound = found,
@@ -172,17 +212,11 @@ object OsintEngine {
                 }
             } catch (e: Exception) {
                 lastError = e.javaClass.simpleName
-                if (attempt == 0) delay(700L)
+                if (attempt == 0) delay(600L)
             }
         }
 
-        return UsernameMatch(
-            handle = handle,
-            platform = site.name,
-            status = "ERROR ($lastError)",
-            finalUrl = targetUrl,
-            isFound = false
-        )
+        return UsernameMatch(handle, site.name, site.category, "ERROR ($lastError)", targetUrl, false)
     }
 
     private fun extractMetadata(html: String): Map<String, String> {
@@ -192,64 +226,215 @@ object OsintEngine {
         for (prop in listOf("og:title", "og:description")) {
             val el = doc.selectFirst("meta[property=$prop]") ?: doc.selectFirst("meta[name=$prop]")
             val content = el?.attr("content")?.trim()
-            if (!content.isNullOrEmpty()) {
-                meta[prop] = content.take(200)
-            }
+            if (!content.isNullOrEmpty()) meta[prop] = content.take(200)
         }
 
         val title = doc.title().trim()
-        if (title.isNotEmpty() && !meta.containsKey("og:title")) {
-            meta["title"] = title.take(120)
-        }
+        if (title.isNotEmpty() && !meta.containsKey("og:title")) meta["title"] = title.take(120)
 
         val relMe = doc.select("a[rel~=\\bme\\b][href^=http]")
             .mapNotNull { it.attr("href").trim().takeIf { h -> h.isNotEmpty() } }
-            .distinct()
-            .take(4)
-        if (relMe.isNotEmpty()) {
-            meta["public_links"] = relMe.joinToString(", ")
-        }
+            .distinct().take(4)
+        if (relMe.isNotEmpty()) meta["public_links"] = relMe.joinToString(", ")
 
         val mailto = doc.select("a[href^=mailto:]")
             .mapNotNull { it.attr("href").removePrefix("mailto:").substringBefore("?").trim().takeIf { e -> e.contains("@") } }
-            .distinct()
-            .take(3)
-        if (mailto.isNotEmpty()) {
-            meta["public_mailto"] = mailto.joinToString(", ")
-        }
+            .distinct().take(3)
+        if (mailto.isNotEmpty()) meta["public_mailto"] = mailto.joinToString(", ")
 
         return meta
     }
 
-    suspend fun fetchGitHubPublicProfile(username: String): GitHubPublicProfile? = withContext(Dispatchers.IO) {
-        val encoded = URLEncoder.encode(username.trim(), "UTF-8")
-        val request = Request.Builder()
-            .url("https://api.github.com/users/$encoded")
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "SocialOsintTool-Android")
-            .build()
+    suspend fun fetchPublicEnrichments(username: String): List<PublicEnrichmentItem> = withContext(Dispatchers.IO) {
+        val clean = username.trim()
+        val encoded = URLEncoder.encode(clean, "UTF-8")
+        val items = mutableListOf<PublicEnrichmentItem>()
 
-        try {
+        // 1. GitHub
+        fetchJson("https://api.github.com/users/$encoded")?.let { json ->
+            val fields = linkedMapOf<String, String>()
+            listOf("login", "name", "bio", "company", "location", "blog", "twitter_username", "email", "public_repos", "followers")
+                .forEach { k ->
+                    val v = json.optString(k)
+                    if (v.isNotEmpty() && v != "null") fields[k] = v
+                }
+            if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("GitHub", fields))
+        }
+
+        // 2. Keybase
+        fetchJson("https://keybase.io/_/api/1.0/user/lookup.json?usernames=$encoded")?.let { json ->
+            val them = json.optJSONArray("them")?.optJSONObject(0)
+            if (them != null) {
+                val fields = linkedMapOf<String, String>()
+                them.optJSONObject("profile")?.let { p ->
+                    listOf("full_name", "bio", "location").forEach { k ->
+                        val v = p.optString(k)
+                        if (v.isNotEmpty() && v != "null") fields[k] = v
+                    }
+                }
+                val proofs = them.optJSONObject("proofs_summary")?.optJSONArray("all")
+                if (proofs != null && proofs.length() > 0) {
+                    val list = (0 until proofs.length().coerceAtMost(6)).mapNotNull { i ->
+                        proofs.optJSONObject(i)?.let { "${it.optString("proof_type")}:${it.optString("nametag")}" }
+                    }
+                    if (list.isNotEmpty()) fields["verified_proofs"] = list.joinToString(", ")
+                }
+                if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("Keybase", fields))
+            }
+        }
+
+        // 3. Reddit
+        fetchJson("https://www.reddit.com/user/$encoded/about.json")?.optJSONObject("data")?.let { d ->
+            val fields = linkedMapOf<String, String>()
+            if (d.has("name")) fields["name"] = d.optString("name")
+            if (d.has("total_karma")) fields["total_karma"] = d.optInt("total_karma").toString()
+            val desc = d.optJSONObject("subreddit")?.optString("public_description")
+            if (!desc.isNullOrEmpty() && desc != "null") fields["bio"] = desc.take(180)
+            if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("Reddit", fields))
+        }
+
+        // 4. Bluesky
+        val actor = if (clean.contains(".")) clean else "$clean.bsky.social"
+        fetchJson("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=${URLEncoder.encode(actor, "UTF-8")}")?.let { d ->
+            val fields = linkedMapOf<String, String>()
+            listOf("handle", "displayName", "description", "followersCount", "postsCount").forEach { k ->
+                val v = d.optString(k)
+                if (v.isNotEmpty() && v != "null") fields[k] = v.take(180)
+            }
+            if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("Bluesky", fields))
+        }
+
+        // 5. Dev.to
+        fetchJson("https://dev.to/api/users/by_username?url=$encoded")?.let { d ->
+            val fields = linkedMapOf<String, String>()
+            listOf("username", "name", "summary", "location", "website_url", "joined_at").forEach { k ->
+                val v = d.optString(k)
+                if (v.isNotEmpty() && v != "null") fields[k] = v.take(180)
+            }
+            if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("Dev.to", fields))
+        }
+
+        items
+    }
+
+    private fun fetchJson(url: String): JSONObject? {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", "SocialOsintTool-Android/2.0")
+            .header("Accept", "application/json")
+            .build()
+        return try {
             client.newCall(request).execute().use { resp ->
-                if (resp.code != 200) return@withContext null
-                val raw = resp.body?.string() ?: return@withContext null
-                val json = JSONObject(raw)
-                GitHubPublicProfile(
-                    login = json.optString("login"),
-                    name = json.optString("name").takeIf { it.isNotEmpty() && it != "null" },
-                    bio = json.optString("bio").takeIf { it.isNotEmpty() && it != "null" },
-                    company = json.optString("company").takeIf { it.isNotEmpty() && it != "null" },
-                    location = json.optString("location").takeIf { it.isNotEmpty() && it != "null" },
-                    blog = json.optString("blog").takeIf { it.isNotEmpty() && it != "null" },
-                    twitterUsername = json.optString("twitter_username").takeIf { it.isNotEmpty() && it != "null" },
-                    email = json.optString("email").takeIf { it.isNotEmpty() && it != "null" },
-                    publicRepos = json.optInt("public_repos", 0),
-                    followers = json.optInt("followers", 0),
-                    htmlUrl = json.optString("html_url")
-                )
+                if (resp.code != 200) return null
+                val raw = resp.body?.string() ?: return null
+                JSONObject(raw)
             }
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun dohLookup(domain: String, rtype: String): List<String> {
+        val encoded = URLEncoder.encode(domain, "UTF-8")
+        val json = fetchJson("https://dns.google/resolve?name=$encoded&type=$rtype") ?: return emptyList()
+        val arr = json.optJSONArray("Answer") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            arr.optJSONObject(i)?.optString("data")?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    suspend fun runDomainRecon(rawDomain: String): DomainReconResult = withContext(Dispatchers.IO) {
+        val clean = rawDomain.trim().lowercase(Locale.US)
+            .removePrefix("https://").removePrefix("http://").substringBefore("/")
+        val aRecs = dohLookup(clean, "A")
+        val mxRecs = dohLookup(clean, "MX")
+
+        val rdapSummary = linkedMapOf<String, String>()
+        fetchJson("https://rdap.org/domain/${URLEncoder.encode(clean, "UTF-8")}")?.let { rdap ->
+            val handle = rdap.optString("handle")
+            if (handle.isNotEmpty() && handle != "null") rdapSummary["handle"] = handle
+            rdap.optJSONArray("events")?.let { events ->
+                for (i in 0 until events.length()) {
+                    val ev = events.optJSONObject(i) ?: continue
+                    val action = ev.optString("eventAction")
+                    val date = ev.optString("eventDate")
+                    if (action in listOf("registration", "expiration") && date.isNotEmpty()) {
+                        rdapSummary[action] = date
+                    }
+                }
+            }
+        }
+
+        val subs = sortedSetOf<String>()
+        try {
+            val req = Request.Builder()
+                .url("https://crt.sh/?q=%.${URLEncoder.encode(clean, "UTF-8")}&output=json")
+                .header("User-Agent", "SocialOsintTool-Android/2.0")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 200) {
+                    val arr = JSONArray(resp.body?.string().orEmpty())
+                    for (i in 0 until arr.length()) {
+                        val nv = arr.optJSONObject(i)?.optString("name_value").orEmpty()
+                        nv.lines().forEach { line ->
+                            val n = line.trim().lowercase(Locale.US).removePrefix("*.")
+                            if (n.endsWith(clean) && n != clean) subs.add(n)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        DomainReconResult(clean, aRecs, mxRecs, rdapSummary, subs.take(20))
+    }
+
+    suspend fun runEmailRecon(rawEmail: String): EmailReconResult = withContext(Dispatchers.IO) {
+        val clean = rawEmail.trim().lowercase(Locale.US)
+        if (!android.util.Patterns.EMAIL_ADDRESS.matcher(clean).matches()) {
+            return@withContext EmailReconResult(error = "Invalid email format.")
+        }
+        val domain = clean.substringAfter("@")
+        val mx = dohLookup(domain, "MX")
+        val provider = detectMailProvider(mx)
+
+        val sha256 = MessageDigest.getInstance("SHA-256")
+            .digest(clean.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+        var gName: String? = null
+        var gBio: String? = null
+        var gLoc: String? = null
+        var gUrl: String? = null
+
+        fetchJson("https://en.gravatar.com/$sha256.json")?.optJSONArray("entry")?.optJSONObject(0)?.let { entry ->
+            gName = entry.optString("displayName").takeIf { it.isNotEmpty() && it != "null" }
+            gBio = entry.optString("aboutMe").takeIf { it.isNotEmpty() && it != "null" }
+            gLoc = entry.optString("currentLocation").takeIf { it.isNotEmpty() && it != "null" }
+            gUrl = entry.optString("profileUrl").takeIf { it.isNotEmpty() && it != "null" }
+        }
+
+        EmailReconResult(
+            email = clean,
+            mailProvider = provider,
+            gravatarName = gName,
+            gravatarBio = gBio,
+            gravatarLocation = gLoc,
+            gravatarUrl = gUrl
+        )
+    }
+
+    private fun detectMailProvider(mx: List<String>): String {
+        val joined = mx.joinToString(" ").lowercase(Locale.US)
+        return when {
+            joined.isEmpty() -> "None / Unknown"
+            "google" in joined || "gmail" in joined -> "Google Workspace / Gmail"
+            "outlook" in joined -> "Microsoft 365 / Outlook"
+            "proton" in joined -> "Proton Mail"
+            "zoho" in joined -> "Zoho Mail"
+            "icloud" in joined || "me.com" in joined -> "Apple iCloud Mail"
+            "yahoo" in joined -> "Yahoo Mail"
+            else -> mx.first()
         }
     }
 
@@ -261,11 +446,7 @@ object OsintEngine {
                 return PhoneMetadata(error = "Invalid number. Include country code (e.g., +919876543210).")
             }
             val regionCode = util.getRegionCodeForNumber(parsed) ?: "Unknown"
-            val country = if (regionCode != "Unknown") {
-                Locale("", regionCode).displayCountry.ifEmpty { regionCode }
-            } else {
-                "Unknown"
-            }
+            val country = if (regionCode != "Unknown") Locale("", regionCode).displayCountry.ifEmpty { regionCode } else "Unknown"
             val lineType = when (util.getNumberType(parsed)) {
                 PhoneNumberUtil.PhoneNumberType.MOBILE -> "Mobile"
                 PhoneNumberUtil.PhoneNumberType.FIXED_LINE -> "Fixed Line"
@@ -286,50 +467,145 @@ object OsintEngine {
         }
     }
 
+    fun inspectImageExif(context: Context, uri: Uri): ExifResult {
+        return try {
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: return ExifResult("Selected Image", error = "Unable to open image stream.")
+            stream.use { input ->
+                val exif = ExifInterface(input)
+                val tags = linkedMapOf<String, String>()
+                val keys = listOf(
+                    ExifInterface.TAG_MAKE to "Camera Make",
+                    ExifInterface.TAG_MODEL to "Camera Model",
+                    ExifInterface.TAG_SOFTWARE to "Software",
+                    ExifInterface.TAG_DATETIME_ORIGINAL to "Date Taken",
+                    ExifInterface.TAG_IMAGE_WIDTH to "Width",
+                    ExifInterface.TAG_IMAGE_LENGTH to "Height"
+                )
+                keys.forEach { (tag, label) ->
+                    val v = exif.getAttribute(tag)
+                    if (!v.isNullOrEmpty()) tags[label] = v
+                }
+                val latLong = exif.latLong
+                if (latLong != null) {
+                    tags["GPS Coordinates"] = "%.5f, %.5f".format(latLong[0], latLong[1])
+                }
+                ExifResult(uri.lastPathSegment ?: "Image", tags)
+            }
+        } catch (e: Exception) {
+            ExifResult("Selected Image", error = e.message ?: "Failed to read EXIF.")
+        }
+    }
+
+    fun computeCorrelations(
+        matches: List<UsernameMatch>,
+        enrichments: List<PublicEnrichmentItem>
+    ): List<CorrelationFinding> {
+        val findings = mutableListOf<CorrelationFinding>()
+        val gh = enrichments.firstOrNull { it.source == "GitHub" }?.fields.orEmpty()
+        val kb = enrichments.firstOrNull { it.source == "Keybase" }?.fields.orEmpty()
+        val devto = enrichments.firstOrNull { it.source == "Dev.to" }?.fields.orEmpty()
+
+        kb["verified_proofs"]?.let {
+            findings.add(CorrelationFinding("HIGH", "Keybase verified public proofs: $it"))
+        }
+        val ghBlog = gh["blog"]?.trim()?.lowercase(Locale.US)?.trimEnd('/')
+        val devBlog = devto["website_url"]?.trim()?.lowercase(Locale.US)?.trimEnd('/')
+        if (!ghBlog.isNullOrEmpty() && ghBlog == devBlog) {
+            findings.add(CorrelationFinding("HIGH", "GitHub and Dev.to share the same website: ${gh["blog"]}"))
+        }
+        gh["twitter_username"]?.let {
+            findings.add(CorrelationFinding("MEDIUM", "GitHub profile links to X/Twitter @$it"))
+        }
+        val foundUrls = matches.filter { it.isFound }.map { it.finalUrl.lowercase(Locale.US) }
+        matches.filter { it.isFound }.forEach { m ->
+            val links = m.metadata["public_links"]?.lowercase(Locale.US).orEmpty()
+            foundUrls.filter { it != m.finalUrl.lowercase(Locale.US) && links.contains(it) }
+                .forEach { target ->
+                    findings.add(CorrelationFinding("HIGH", "${m.platform} links directly to $target via rel='me'"))
+                }
+        }
+        return findings
+    }
+
     fun toJsonReport(report: OsintReport): String {
         val root = JSONObject()
-        val matchesArr = JSONArray()
-        for (m in report.usernameMatches) {
-            val obj = JSONObject()
-            obj.put("handle", m.handle)
-            obj.put("platform", m.platform)
-            obj.put("status", m.status)
-            obj.put("final_url", m.finalUrl)
-            obj.put("metadata", JSONObject(m.metadata))
-            matchesArr.put(obj)
-        }
-        root.put("username_recon", matchesArr)
-
-        report.githubProfile?.let { gh ->
-            val ghObj = JSONObject()
-            ghObj.put("login", gh.login)
-            ghObj.put("name", gh.name)
-            ghObj.put("bio", gh.bio)
-            ghObj.put("company", gh.company)
-            ghObj.put("location", gh.location)
-            ghObj.put("blog", gh.blog)
-            ghObj.put("twitter_username", gh.twitterUsername)
-            ghObj.put("email", gh.email)
-            ghObj.put("public_repos", gh.publicRepos)
-            ghObj.put("followers", gh.followers)
-            ghObj.put("html_url", gh.htmlUrl)
-            root.put("github_public_profile", ghObj)
-        }
-
-        report.phoneMetadata?.let { ph ->
-            val phObj = JSONObject()
-            if (ph.error != null) {
-                phObj.put("error", ph.error)
-            } else {
-                phObj.put("e164", ph.e164)
-                phObj.put("international", ph.international)
-                phObj.put("country", ph.country)
-                phObj.put("region_code", ph.regionCode)
-                phObj.put("line_type", ph.lineType)
+        root.put("target", report.targetLabel)
+        root.put("username_recon", JSONArray().apply {
+            report.usernameMatches.forEach { m ->
+                put(JSONObject().apply {
+                    put("handle", m.handle)
+                    put("category", m.category)
+                    put("platform", m.platform)
+                    put("status", m.status)
+                    put("final_url", m.finalUrl)
+                    put("metadata", JSONObject(m.metadata))
+                })
             }
-            root.put("phone_recon", phObj)
+        })
+        root.put("public_enrichments", JSONArray().apply {
+            report.enrichments.forEach { e ->
+                put(JSONObject().apply {
+                    put("source", e.source)
+                    put("fields", JSONObject(e.fields))
+                })
+            }
+        })
+        root.put("correlations", JSONArray().apply {
+            report.correlations.forEach { c ->
+                put(JSONObject().apply {
+                    put("confidence", c.confidence)
+                    put("detail", c.detail)
+                })
+            }
+        })
+        report.domainRecon?.let { d ->
+            root.put("domain_recon", JSONObject().apply {
+                put("domain", d.domain)
+                put("dns_a", JSONArray(d.dnsA))
+                put("dns_mx", JSONArray(d.dnsMx))
+                put("rdap", JSONObject(d.rdapSummary))
+                put("subdomains", JSONArray(d.subdomains))
+            })
         }
-
+        report.emailRecon?.let { em ->
+            root.put("email_recon", JSONObject().apply {
+                put("email", em.email)
+                put("mail_provider", em.mailProvider)
+                put("gravatar_name", em.gravatarName)
+                put("gravatar_url", em.gravatarUrl)
+                put("error", em.error)
+            })
+        }
+        report.phoneMetadata?.let { ph ->
+            root.put("phone_recon", JSONObject().apply {
+                put("e164", ph.e164)
+                put("international", ph.international)
+                put("country", ph.country)
+                put("line_type", ph.lineType)
+                put("error", ph.error)
+            })
+        }
+        report.exifResult?.let { ex ->
+            root.put("image_exif", JSONObject().apply {
+                put("file", ex.fileName)
+                put("tags", JSONObject(ex.tags))
+                put("error", ex.error)
+            })
+        }
         return root.toString(2)
+    }
+
+    fun toHtmlSummary(report: OsintReport): String {
+        val foundRows = report.usernameMatches.filter { it.isFound }.joinToString("") {
+            "<li><b>${it.platform}</b> (${it.handle}): <a href='${it.finalUrl}'>${it.finalUrl}</a></li>"
+        }
+        return """
+            <html><body style="font-family:sans-serif;background:#0b1120;color:#e2e8f0;padding:16px;">
+            <h2 style="color:#38bdf8;">Social OSINT Report: ${report.targetLabel}</h2>
+            <h3>Found Profiles</h3><ul>$foundRows</ul>
+            <h3>Raw JSON</h3><pre>${toJsonReport(report)}</pre>
+            </body></html>
+        """.trimIndent()
     }
 }

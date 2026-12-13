@@ -3,7 +3,8 @@ reports/
 
 # Python
 __pycache__/
-*.py[cod]
+*.py[codz]
+*$py.class
 .venv/
 venv/
 

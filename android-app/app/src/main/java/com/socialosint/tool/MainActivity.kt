@@ -1,12 +1,16 @@
 package com.socialosint.tool
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,25 +22,33 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
@@ -54,6 +66,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val AppBg = Color(0xFF0B1120)
 private val CardBg = Color(0xFF111827)
@@ -81,6 +95,37 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun saveHistoryEntry(context: Context, label: String, summary: String) {
+    val prefs = context.getSharedPreferences("osint_history", Context.MODE_PRIVATE)
+    val arr = try {
+        JSONArray(prefs.getString("items", "[]") ?: "[]")
+    } catch (_: Exception) {
+        JSONArray()
+    }
+    val updated = JSONArray()
+    updated.put(JSONObject().apply {
+        put("label", label)
+        put("summary", summary)
+    })
+    for (i in 0 until arr.length().coerceAtMost(14)) {
+        updated.put(arr.getJSONObject(i))
+    }
+    prefs.edit().putString("items", updated.toString()).apply()
+}
+
+private fun loadHistoryEntries(context: Context): List<Pair<String, String>> {
+    val prefs = context.getSharedPreferences("osint_history", Context.MODE_PRIVATE)
+    return try {
+        val arr = JSONArray(prefs.getString("items", "[]") ?: "[]")
+        (0 until arr.length()).map { i ->
+            val obj = arr.getJSONObject(i)
+            obj.optString("label") to obj.optString("summary")
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OsintScreen() {
@@ -89,33 +134,82 @@ fun OsintScreen() {
 
     var usernameInput by remember { mutableStateOf("") }
     var phoneInput by remember { mutableStateOf("") }
+    var domainInput by remember { mutableStateOf("") }
+    var emailInput by remember { mutableStateOf("") }
+    var selectedCategory by remember { mutableStateOf("All") }
     var usePermutations by remember { mutableStateOf(false) }
     var foundOnly by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<OsintReport?>(null) }
+    var showHistory by remember { mutableStateOf(false) }
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+        if (uri != null) {
+            val exif = OsintEngine.inspectImageExif(context, uri)
+            report = (report ?: OsintReport(targetLabel = exif.fileName)).copy(exifResult = exif)
+        }
+    }
+
+    if (showHistory) {
+        val history = remember(showHistory) { loadHistoryEntries(context) }
+        AlertDialog(
+            onDismissRequest = { showHistory = false },
+            containerColor = CardBg,
+            title = { Text("Recent Scan History", color = AccentBlue) },
+            text = {
+                if (history.isEmpty()) {
+                    Text("No saved scans yet.", color = MutedText)
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        history.forEach { (label, summary) ->
+                            Column {
+                                Text(label, fontWeight = FontWeight.Bold, color = Color(0xFFE2E8F0))
+                                Text(summary, color = MutedText, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showHistory = false }) {
+                    Text("Close", color = AccentBlue)
+                }
+            }
+        )
+    }
 
     Scaffold(
         containerColor = AppBg,
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        "Social OSINT (Public Data)",
-                        fontWeight = FontWeight.Bold,
-                        color = AccentBlue
-                    )
+                    Text("Social OSINT", fontWeight = FontWeight.Bold, color = AccentBlue)
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = CardBg),
                 actions = {
+                    IconButton(onClick = { showHistory = true }) {
+                        Icon(Icons.Default.History, contentDescription = "History", tint = AccentBlue)
+                    }
                     if (report != null) {
+                        IconButton(onClick = {
+                            val html = OsintEngine.toHtmlSummary(report!!)
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/html"
+                                putExtra(Intent.EXTRA_SUBJECT, "OSINT HTML Report")
+                                putExtra(Intent.EXTRA_TEXT, html)
+                            }
+                            context.startActivity(Intent.createChooser(intent, "Share HTML Report"))
+                        }) {
+                            Icon(Icons.Default.Code, contentDescription = "Share HTML", tint = AccentBlue)
+                        }
                         IconButton(onClick = {
                             val json = OsintEngine.toJsonReport(report!!)
                             val intent = Intent(Intent.ACTION_SEND).apply {
                                 type = "application/json"
-                                putExtra(Intent.EXTRA_SUBJECT, "OSINT Public Recon Report")
+                                putExtra(Intent.EXTRA_SUBJECT, "OSINT JSON Report")
                                 putExtra(Intent.EXTRA_TEXT, json)
                             }
-                            context.startActivity(Intent.createChooser(intent, "Share OSINT Report"))
+                            context.startActivity(Intent.createChooser(intent, "Share JSON Report"))
                         }) {
                             Icon(Icons.Default.Share, contentDescription = "Share JSON", tint = AccentBlue)
                         }
@@ -138,31 +232,23 @@ fun OsintScreen() {
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedTextField(
-                            value = usernameInput,
-                            onValueChange = { usernameInput = it },
-                            label = { Text("Username / Handle") },
-                            placeholder = { Text("e.g. octocat") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentBlue,
-                                unfocusedBorderColor = Color(0xFF334155)
-                            )
-                        )
+                        OsintField(usernameInput, { usernameInput = it }, "Username / Handle", "e.g. octocat")
+                        OsintField(domainInput, { domainInput = it }, "Domain (DNS / RDAP / crt.sh)", "e.g. example.com")
+                        OsintField(emailInput, { emailInput = it }, "Email (Gravatar / MX)", "e.g. user@example.com")
+                        OsintField(phoneInput, { phoneInput = it }, "Phone Number (E.164)", "e.g. +919876543210")
 
-                        OutlinedTextField(
-                            value = phoneInput,
-                            onValueChange = { phoneInput = it },
-                            label = { Text("Phone Number (E.164)") },
-                            placeholder = { Text("e.g. +919876543210") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = AccentBlue,
-                                unfocusedBorderColor = Color(0xFF334155)
-                            )
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OsintEngine.categories.forEach { cat ->
+                                FilterChip(
+                                    selected = selectedCategory == cat,
+                                    onClick = { selectedCategory = cat },
+                                    label = { Text(cat, fontSize = 12.sp) }
+                                )
+                            }
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -182,46 +268,89 @@ fun OsintScreen() {
                             Switch(checked = foundOnly, onCheckedChange = { foundOnly = it })
                         }
 
-                        Button(
-                            onClick = {
-                                val u = usernameInput.trim()
-                                val p = phoneInput.trim()
-                                if (u.isEmpty() && p.isEmpty()) return@Button
-                                isRunning = true
-                                scope.launch {
-                                    val matches = if (u.isNotEmpty()) {
-                                        val handles = if (usePermutations) OsintEngine.generateVariants(u) else listOf(u)
-                                        OsintEngine.runUsernameRecon(handles)
-                                    } else emptyList()
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    val u = usernameInput.trim()
+                                    val p = phoneInput.trim()
+                                    val d = domainInput.trim()
+                                    val e = emailInput.trim()
+                                    if (u.isEmpty() && p.isEmpty() && d.isEmpty() && e.isEmpty()) return@Button
 
-                                    val gh = if (u.isNotEmpty()) OsintEngine.fetchGitHubPublicProfile(u) else null
-                                    val phone = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
+                                    isRunning = true
+                                    scope.launch {
+                                        val matches = if (u.isNotEmpty()) {
+                                            val handles = if (usePermutations) OsintEngine.generateVariants(u) else listOf(u)
+                                            OsintEngine.runUsernameRecon(handles, selectedCategory)
+                                        } else emptyList()
 
-                                    report = OsintReport(
-                                        usernameMatches = matches,
-                                        githubProfile = gh,
-                                        phoneMetadata = phone
-                                    )
-                                    isRunning = false
+                                        val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u) else emptyList()
+                                        val corrs = OsintEngine.computeCorrelations(matches, enrichments)
+                                        val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
+                                        val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e) else null
+                                        val phoneRes = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
+
+                                        val label = listOf(u, d, e, p).filter { it.isNotEmpty() }.joinToString(" | ")
+                                        val newReport = OsintReport(
+                                            targetLabel = label,
+                                            usernameMatches = matches,
+                                            enrichments = enrichments,
+                                            correlations = corrs,
+                                            domainRecon = domRes,
+                                            emailRecon = emailRes,
+                                            phoneMetadata = phoneRes
+                                        )
+                                        report = newReport
+                                        saveHistoryEntry(
+                                            context,
+                                            label,
+                                            "${matches.count { it.isFound }} profiles found, ${enrichments.size} API enrichments"
+                                        )
+                                        isRunning = false
+                                    }
+                                },
+                                enabled = !isRunning && listOf(usernameInput, phoneInput, domainInput, emailInput).any { it.isNotBlank() },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                            ) {
+                                if (isRunning) {
+                                    CircularProgressIndicator(modifier = Modifier.height(18.dp).width(18.dp), color = AppBg, strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Scanning...", fontWeight = FontWeight.Bold)
+                                } else {
+                                    Icon(Icons.Default.Search, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Run Recon", fontWeight = FontWeight.Bold)
                                 }
-                            },
-                            enabled = !isRunning && (usernameInput.isNotBlank() || phoneInput.isNotBlank()),
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
-                        ) {
-                            if (isRunning) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.height(18.dp).width(18.dp),
-                                    color = AppBg,
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("Scanning Public Sources...", fontWeight = FontWeight.Bold)
-                            } else {
-                                Icon(Icons.Default.Search, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Run Public Recon", fontWeight = FontWeight.Bold)
                             }
+
+                            OutlinedButton(onClick = { imagePicker.launch("image/*") }) {
+                                Icon(Icons.Default.Image, contentDescription = "Inspect EXIF", tint = AccentBlue)
+                                Spacer(Modifier.width(4.dp))
+                                Text("EXIF", color = AccentBlue)
+                            }
+                        }
+                    }
+                }
+            }
+
+            report?.exifResult?.let { ex ->
+                item {
+                    SectionHeader("Local Image EXIF (${ex.fileName})")
+                    InfoCard {
+                        if (ex.error != null) Text(ex.error, color = ErrorRed)
+                        else if (ex.tags.isEmpty()) Text("No EXIF metadata embedded in this image.", color = MutedText)
+                        else ex.tags.forEach { (k, v) -> KeyValueRow(k, v) }
+                    }
+                }
+            }
+
+            report?.correlations?.takeIf { it.isNotEmpty() }?.let { corrs ->
+                item {
+                    SectionHeader("Cross-Link Correlations")
+                    InfoCard {
+                        corrs.forEach { c ->
+                            Text("[${c.confidence}] ${c.detail}", color = FoundGreen, fontSize = 13.sp)
                         }
                     }
                 }
@@ -230,44 +359,59 @@ fun OsintScreen() {
             report?.phoneMetadata?.let { ph ->
                 item {
                     SectionHeader("Phone Number Metadata")
-                    Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(12.dp)) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            if (ph.error != null) {
-                                Text(ph.error, color = ErrorRed)
-                            } else {
-                                KeyValueRow("E.164", ph.e164.orEmpty())
-                                KeyValueRow("International", ph.international.orEmpty())
-                                KeyValueRow("Country", "${ph.country} (${ph.regionCode})")
-                                KeyValueRow("Line Type", ph.lineType.orEmpty())
-                            }
+                    InfoCard {
+                        if (ph.error != null) Text(ph.error, color = ErrorRed)
+                        else {
+                            KeyValueRow("E.164", ph.e164.orEmpty())
+                            KeyValueRow("International", ph.international.orEmpty())
+                            KeyValueRow("Country", "${ph.country} (${ph.regionCode})")
+                            KeyValueRow("Line Type", ph.lineType.orEmpty())
                         }
                     }
                 }
             }
 
-            report?.githubProfile?.let { gh ->
+            report?.emailRecon?.let { em ->
                 item {
-                    SectionHeader("GitHub Public Profile")
-                    Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(12.dp)) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            KeyValueRow("Login", gh.login)
-                            gh.name?.let { KeyValueRow("Name", it) }
-                            gh.bio?.let { KeyValueRow("Bio", it) }
-                            gh.company?.let { KeyValueRow("Company", it) }
-                            gh.location?.let { KeyValueRow("Location", it) }
-                            gh.blog?.let { KeyValueRow("Blog", it) }
-                            gh.twitterUsername?.let { KeyValueRow("X / Twitter", "@$it") }
-                            gh.email?.let { KeyValueRow("Public Email", it) }
-                            KeyValueRow("Repos / Followers", "${gh.publicRepos} / ${gh.followers}")
+                    SectionHeader("Email Public Recon")
+                    InfoCard {
+                        if (em.error != null) Text(em.error, color = ErrorRed)
+                        else {
+                            KeyValueRow("Email", em.email.orEmpty())
+                            KeyValueRow("Mail Provider", em.mailProvider.orEmpty())
+                            em.gravatarName?.let { KeyValueRow("Gravatar Name", it) }
+                            em.gravatarLocation?.let { KeyValueRow("Location", it) }
+                            em.gravatarBio?.let { KeyValueRow("Bio", it) }
+                            em.gravatarUrl?.let { KeyValueRow("Gravatar URL", it) }
                         }
                     }
                 }
             }
 
-            val visibleMatches = report?.usernameMatches
-                ?.filter { !foundOnly || it.isFound }
-                .orEmpty()
+            report?.domainRecon?.let { dom ->
+                item {
+                    SectionHeader("Domain Recon (${dom.domain})")
+                    InfoCard {
+                        KeyValueRow("DNS A", dom.dnsA.joinToString(", ").ifEmpty { "None" })
+                        KeyValueRow("DNS MX", dom.dnsMx.joinToString(", ").ifEmpty { "None" })
+                        dom.rdapSummary.forEach { (k, v) -> KeyValueRow("RDAP $k", v) }
+                        if (dom.subdomains.isNotEmpty()) {
+                            Text("Subdomains (crt.sh): ${dom.subdomains.joinToString(", ")}", color = MutedText, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
 
+            report?.enrichments?.forEach { en ->
+                item {
+                    SectionHeader("${en.source} Public API")
+                    InfoCard {
+                        en.fields.forEach { (k, v) -> KeyValueRow(k, v) }
+                    }
+                }
+            }
+
+            val visibleMatches = report?.usernameMatches?.filter { !foundOnly || it.isFound }.orEmpty()
             if (visibleMatches.isNotEmpty()) {
                 item {
                     SectionHeader("Username Recon (${visibleMatches.count { it.isFound }} found)")
@@ -276,12 +420,9 @@ fun OsintScreen() {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = CardBg),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(item.finalUrl))
-                                context.startActivity(intent)
-                            }
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.finalUrl)))
+                        }
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
@@ -290,7 +431,7 @@ fun OsintScreen() {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    "${item.platform} (${item.handle})",
+                                    "${item.platform} • ${item.category} (${item.handle})",
                                     fontWeight = FontWeight.Bold,
                                     color = Color(0xFFE2E8F0)
                                 )
@@ -302,12 +443,7 @@ fun OsintScreen() {
                                         fontSize = 12.sp
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Icon(
-                                        Icons.Default.OpenInNew,
-                                        contentDescription = "Open",
-                                        tint = AccentBlue,
-                                        modifier = Modifier.height(16.dp).width(16.dp)
-                                    )
+                                    Icon(Icons.Default.OpenInNew, contentDescription = "Open", tint = AccentBlue, modifier = Modifier.height(16.dp).width(16.dp))
                                 }
                             }
                             Text(item.finalUrl, color = AccentBlue, fontSize = 12.sp)
@@ -323,14 +459,33 @@ fun OsintScreen() {
 }
 
 @Composable
-private fun SectionHeader(title: String) {
-    Text(
-        text = title,
-        color = AccentBlue,
-        fontWeight = FontWeight.Bold,
-        fontSize = 16.sp,
-        modifier = Modifier.padding(top = 4.dp)
+private fun OsintField(value: String, onChange: (String) -> Unit, label: String, placeholder: String) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        placeholder = { Text(placeholder) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = AccentBlue,
+            unfocusedBorderColor = Color(0xFF334155)
+        )
     )
+}
+
+@Composable
+private fun InfoCard(content: @Composable () -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = CardBg), shape = RoundedCornerShape(12.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(title: String) {
+    Text(text = title, color = AccentBlue, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 4.dp))
 }
 
 @Composable

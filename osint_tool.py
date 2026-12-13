@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -12,14 +13,16 @@ import aiohttp
 from bs4 import BeautifulSoup
 import phonenumbers
 from phonenumbers import carrier, geocoder, timezone as pn_timezone
+from PIL import ExifTags, Image
 from rich.console import Console
 from rich.table import Table
 
 console = Console()
 
-# Optional: Set via environment variables for automated Google Custom Search dorking
+# Optional API keys via environment variables
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 GOOGLE_CX = os.getenv("GOOGLE_CX", "")
+HIBP_API_KEY = os.getenv("HIBP_API_KEY", "")
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -30,72 +33,168 @@ USER_AGENTS = [
 BUILTIN_SITES = {
     "Instagram": {
         "url": "https://www.instagram.com/{}/",
+        "category": "Social",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": "/accounts/login",
     },
     "Snapchat": {
         "url": "https://www.snapchat.com/add/{}",
-        "error_type": "status_code",
-        "error_code": 404,
-        "redirect_contains": None,
-    },
-    "GitHub": {
-        "url": "https://github.com/{}",
+        "category": "Social",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": None,
     },
     "Reddit": {
         "url": "https://www.reddit.com/user/{}",
+        "category": "Social",
         "error_type": "text",
         "error_text": "Sorry, nobody on Reddit goes by that name.",
         "redirect_contains": "/login",
     },
+    "Bluesky": {
+        "url": "https://bsky.app/profile/{}.bsky.social",
+        "category": "Social",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "Pinterest": {
+        "url": "https://www.pinterest.com/{}/",
+        "category": "Social",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "GitHub": {
+        "url": "https://github.com/{}",
+        "category": "Developer",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
     "GitLab": {
         "url": "https://gitlab.com/{}",
+        "category": "Developer",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": "/users/sign_in",
     },
-    "Steam": {
-        "url": "https://steamcommunity.com/id/{}",
-        "error_type": "text",
-        "error_text": "The specified profile could not be found.",
-        "redirect_contains": None,
-    },
     "Dev.to": {
         "url": "https://dev.to/{}",
+        "category": "Developer",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": None,
     },
     "Keybase": {
         "url": "https://keybase.io/{}",
+        "category": "Developer",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": None,
     },
     "PyPI": {
         "url": "https://pypi.org/user/{}/",
+        "category": "Developer",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "npm": {
+        "url": "https://www.npmjs.com/~{}",
+        "category": "Developer",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "DockerHub": {
+        "url": "https://hub.docker.com/u/{}",
+        "category": "Developer",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "CodePen": {
+        "url": "https://codepen.io/{}",
+        "category": "Developer",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "Kaggle": {
+        "url": "https://www.kaggle.com/{}",
+        "category": "Developer",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "HuggingFace": {
+        "url": "https://huggingface.co/{}",
+        "category": "Developer",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": None,
     },
     "HackerNews": {
         "url": "https://news.ycombinator.com/user?id={}",
+        "category": "Developer",
         "error_type": "text",
         "error_text": "No such user.",
         "redirect_contains": None,
     },
     "Medium": {
         "url": "https://medium.com/@{}",
+        "category": "Creator",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": None,
     },
     "Linktree": {
         "url": "https://linktr.ee/{}",
+        "category": "Creator",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "Behance": {
+        "url": "https://www.behance.net/{}",
+        "category": "Creator",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "Dribbble": {
+        "url": "https://dribbble.com/{}",
+        "category": "Creator",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "SoundCloud": {
+        "url": "https://soundcloud.com/{}",
+        "category": "Creator",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "Patreon": {
+        "url": "https://www.patreon.com/{}",
+        "category": "Creator",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": None,
+    },
+    "Steam": {
+        "url": "https://steamcommunity.com/id/{}",
+        "category": "Gaming",
+        "error_type": "text",
+        "error_text": "The specified profile could not be found.",
+        "redirect_contains": None,
+    },
+    "Twitch": {
+        "url": "https://www.twitch.tv/{}",
+        "category": "Gaming",
         "error_type": "status_code",
         "error_code": 404,
         "redirect_contains": None,
@@ -105,26 +204,30 @@ BUILTIN_SITES = {
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 
 
-def load_sites(sites_path: str | None) -> dict:
-    """Load site definitions from an external JSON file or fall back to built-in sites."""
+def load_sites(sites_path: str | None, category: str | None = None) -> dict:
+    """Load site definitions from external JSON or built-in sites, optionally filtered by category."""
+    sites = BUILTIN_SITES
     if sites_path and os.path.exists(sites_path):
         with open(sites_path, "r", encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, dict) and data:
-                return data
-    return BUILTIN_SITES
+                sites = data
+
+    if category:
+        cat_low = category.strip().lower()
+        filtered = {
+            name: cfg
+            for name, cfg in sites.items()
+            if cfg.get("category", "").lower() == cat_low
+        }
+        return filtered or sites
+    return sites
 
 
 def generate_username_variants(username: str) -> list[str]:
     """Generate common public handle permutations for broader correlation."""
     base = username.strip()
-    candidates = [
-        base,
-        f"{base}_",
-        f"_{base}",
-        f"{base}.dev",
-        f"the{base}",
-    ]
+    candidates = [base, f"{base}_", f"_{base}", f"{base}.dev", f"the{base}"]
     seen = set()
     variants = []
     for item in candidates:
@@ -175,9 +278,10 @@ async def fetch_with_retry(
     session: aiohttp.ClientSession,
     url: str,
     timeout: int,
+    proxy: str | None = None,
     retries: int = 2,
 ):
-    """Fetch a URL with randomized user-agent, jitter, and Retry-After backoff."""
+    """Fetch a URL with randomized user-agent, jitter, optional proxy, and Retry-After backoff."""
     last_exc = None
     client_timeout = aiohttp.ClientTimeout(total=timeout)
 
@@ -188,8 +292,14 @@ async def fetch_with_retry(
             "Accept-Language": "en-US,en;q=0.9",
         }
         try:
-            await asyncio.sleep(random.uniform(0.15, 0.6))
-            async with session.get(url, headers=headers, timeout=client_timeout, allow_redirects=True) as resp:
+            await asyncio.sleep(random.uniform(0.15, 0.5))
+            async with session.get(
+                url,
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+                allow_redirects=True,
+            ) as resp:
                 status = resp.status
                 final_url = str(resp.url)
                 if status in (429, 503) and attempt < retries:
@@ -215,9 +325,11 @@ async def check_username_site(
     username: str,
     timeout: int,
     extract_meta: bool,
+    proxy: str | None,
 ) -> dict:
     """Check whether a public profile exists for a username on a given platform."""
     target_url = config["url"].format(quote_plus(username))
+    category = config.get("category", "General")
     error_type = config.get("error_type", "status_code")
     error_code = config.get("error_code", 404)
     error_text = config.get("error_text", "")
@@ -225,12 +337,15 @@ async def check_username_site(
 
     async with semaphore:
         try:
-            status, final_url, body = await fetch_with_retry(session, target_url, timeout=timeout)
+            status, final_url, body = await fetch_with_retry(
+                session, target_url, timeout=timeout, proxy=proxy
+            )
 
             if redirect_guard and redirect_guard in final_url:
                 return {
                     "username": username,
                     "platform": platform,
+                    "category": category,
                     "url": target_url,
                     "final_url": final_url,
                     "status": "NOT_FOUND (Login Redirect)",
@@ -250,6 +365,7 @@ async def check_username_site(
             return {
                 "username": username,
                 "platform": platform,
+                "category": category,
                 "url": target_url,
                 "final_url": final_url,
                 "status": "FOUND" if found else "NOT_FOUND",
@@ -260,6 +376,7 @@ async def check_username_site(
             return {
                 "username": username,
                 "platform": platform,
+                "category": category,
                 "url": target_url,
                 "final_url": target_url,
                 "status": f"ERROR ({type(exc).__name__})",
@@ -268,44 +385,13 @@ async def check_username_site(
             }
 
 
-async def fetch_github_public_profile(username: str, timeout: int) -> dict | None:
-    """Fetch publicly listed profile fields from the unauthenticated GitHub Users API."""
-    url = f"https://api.github.com/users/{quote_plus(username)}"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "SocialOsintTool-PublicRecon",
-    }
-    client_timeout = aiohttp.ClientTimeout(total=timeout)
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=client_timeout) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                return {
-                    "login": data.get("login"),
-                    "name": data.get("name"),
-                    "bio": data.get("bio"),
-                    "company": data.get("company"),
-                    "location": data.get("location"),
-                    "blog": data.get("blog"),
-                    "twitter_username": data.get("twitter_username"),
-                    "email": data.get("email"),
-                    "public_repos": data.get("public_repos"),
-                    "followers": data.get("followers"),
-                    "created_at": data.get("created_at"),
-                    "html_url": data.get("html_url"),
-                }
-    except Exception:
-        return None
-
-
 async def run_username_recon(
     usernames: list[str],
     sites: dict,
     concurrency: int,
     timeout: int,
     extract_meta: bool,
+    proxy: str | None = None,
 ) -> list:
     """Run concurrent username checks across all configured sites and username variants."""
     semaphore = asyncio.Semaphore(concurrency)
@@ -320,6 +406,7 @@ async def run_username_recon(
                 username=handle,
                 timeout=timeout,
                 extract_meta=extract_meta,
+                proxy=proxy,
             )
             for handle in usernames
             for platform, cfg in sites.items()
@@ -327,7 +414,382 @@ async def run_username_recon(
         return await asyncio.gather(*tasks)
 
 
-async def run_google_dorks(target: str, is_phone: bool, timeout: int) -> list:
+async def fetch_public_enrichments(
+    username: str,
+    timeout: int,
+    proxy: str | None = None,
+) -> dict:
+    """Query unauthenticated public JSON APIs (GitHub, Keybase, Reddit, Bluesky, Dev.to)."""
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    encoded = quote_plus(username.strip())
+    headers = {"User-Agent": "SocialOsintTool-PublicRecon/2.0"}
+    enrichments: dict = {}
+
+    async with aiohttp.ClientSession() as session:
+        # 1. GitHub
+        try:
+            async with session.get(
+                f"https://api.github.com/users/{encoded}",
+                headers={**headers, "Accept": "application/vnd.github+json"},
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    d = await resp.json()
+                    enrichments["github"] = {
+                        k: d.get(k)
+                        for k in (
+                            "login", "name", "bio", "company", "location",
+                            "blog", "twitter_username", "email",
+                            "public_repos", "followers", "created_at", "html_url",
+                        )
+                        if d.get(k) not in (None, "")
+                    }
+        except Exception:
+            pass
+
+        # 2. Keybase (verified public proofs)
+        try:
+            async with session.get(
+                f"https://keybase.io/_/api/1.0/user/lookup.json?usernames={encoded}",
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    d = await resp.json()
+                    them = (d.get("them") or [None])[0]
+                    if them:
+                        proofs = [
+                            f"{p.get('proof_type')}: {p.get('nametag')} ({p.get('service_url')})"
+                            for p in them.get("proofs_summary", {}).get("all", [])
+                        ]
+                        profile = them.get("profile", {})
+                        enrichments["keybase"] = {
+                            "username": them.get("basics", {}).get("username"),
+                            "full_name": profile.get("full_name"),
+                            "bio": profile.get("bio"),
+                            "location": profile.get("location"),
+                            "verified_proofs": proofs[:10],
+                        }
+        except Exception:
+            pass
+
+        # 3. Reddit public about.json
+        try:
+            async with session.get(
+                f"https://www.reddit.com/user/{encoded}/about.json",
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    d = (await resp.json()).get("data", {})
+                    if d.get("name"):
+                        created = d.get("created_utc")
+                        enrichments["reddit"] = {
+                            "name": d.get("name"),
+                            "total_karma": d.get("total_karma"),
+                            "created_utc": datetime.fromtimestamp(created, dt_timezone.utc).strftime("%Y-%m-%d") if created else None,
+                            "public_description": (d.get("subreddit") or {}).get("public_description") or None,
+                        }
+        except Exception:
+            pass
+
+        # 4. Bluesky public actor API
+        actor = username.strip() if "." in username else f"{username.strip()}.bsky.social"
+        try:
+            async with session.get(
+                f"https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={quote_plus(actor)}",
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    d = await resp.json()
+                    enrichments["bluesky"] = {
+                        "handle": d.get("handle"),
+                        "displayName": d.get("displayName"),
+                        "description": d.get("description"),
+                        "followersCount": d.get("followersCount"),
+                        "postsCount": d.get("postsCount"),
+                    }
+        except Exception:
+            pass
+
+        # 5. Dev.to public user API
+        try:
+            async with session.get(
+                f"https://dev.to/api/users/by_username?url={encoded}",
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    d = await resp.json()
+                    if d.get("username"):
+                        enrichments["devto"] = {
+                            "username": d.get("username"),
+                            "name": d.get("name"),
+                            "summary": d.get("summary"),
+                            "location": d.get("location"),
+                            "website_url": d.get("website_url"),
+                            "joined_at": d.get("joined_at"),
+                        }
+        except Exception:
+            pass
+
+    return enrichments
+
+
+async def doh_lookup(session: aiohttp.ClientSession, domain: str, rtype: str, timeout: int, proxy: str | None) -> list[str]:
+    """Query Google DNS-over-HTTPS for public DNS records."""
+    url = f"https://dns.google/resolve?name={quote_plus(domain)}&type={rtype}"
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout), proxy=proxy) as resp:
+            if resp.status != 200:
+                return []
+            payload = await resp.json()
+            return [ans.get("data", "").strip() for ans in payload.get("Answer", []) if ans.get("data")]
+    except Exception:
+        return []
+
+
+async def run_domain_recon(domain: str, timeout: int, proxy: str | None = None) -> dict:
+    """Perform public DNS, RDAP registration, and crt.sh subdomain recon for a domain."""
+    clean_domain = domain.strip().lower().removeprefix("https://").removeprefix("http://").split("/")[0]
+    result: dict = {"domain": clean_domain, "dns": {}, "rdap": {}, "subdomains": []}
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+
+    async with aiohttp.ClientSession() as session:
+        a_recs, mx_recs, txt_recs = await asyncio.gather(
+            doh_lookup(session, clean_domain, "A", timeout, proxy),
+            doh_lookup(session, clean_domain, "MX", timeout, proxy),
+            doh_lookup(session, clean_domain, "TXT", timeout, proxy),
+        )
+        result["dns"] = {"A": a_recs, "MX": mx_recs, "TXT": txt_recs}
+
+        # RDAP lookup
+        try:
+            async with session.get(
+                f"https://rdap.org/domain/{quote_plus(clean_domain)}",
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    rdap = await resp.json()
+                    events = {ev.get("eventAction"): ev.get("eventDate") for ev in rdap.get("events", [])}
+                    nameservers = [ns.get("ldhName") for ns in rdap.get("nameservers", []) if ns.get("ldhName")]
+                    result["rdap"] = {
+                        "handle": rdap.get("handle"),
+                        "status": rdap.get("status", []),
+                        "registered": events.get("registration"),
+                        "expires": events.get("expiration"),
+                        "nameservers": nameservers[:6],
+                    }
+        except Exception:
+            pass
+
+        # crt.sh public Certificate Transparency logs
+        try:
+            async with session.get(
+                f"https://crt.sh/?q=%.{quote_plus(clean_domain)}&output=json",
+                timeout=aiohttp.ClientTimeout(total=max(timeout, 15)),
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    entries = await resp.json(content_type=None)
+                    subs = set()
+                    for entry in entries:
+                        for name in str(entry.get("name_value", "")).splitlines():
+                            n = name.strip().lower().lstrip("*.")
+                            if n.endswith(clean_domain) and n != clean_domain:
+                                subs.add(n)
+                    result["subdomains"] = sorted(subs)[:25]
+        except Exception:
+            pass
+
+    return result
+
+
+def detect_mail_provider(mx_records: list[str]) -> str:
+    """Identify common mail hosting providers from public MX records."""
+    joined = " ".join(mx_records).lower()
+    if not joined:
+        return "None / Unknown"
+    if "google" in joined or "gmail" in joined:
+        return "Google Workspace / Gmail"
+    if "outlook" in joined or "protection.outlook.com" in joined:
+        return "Microsoft 365 / Outlook"
+    if "protonmail" in joined or "proton.ch" in joined:
+        return "Proton Mail"
+    if "zoho" in joined:
+        return "Zoho Mail"
+    if "icloud" in joined or "me.com" in joined:
+        return "Apple iCloud Mail"
+    if "yahoodns" in joined:
+        return "Yahoo Mail"
+    return mx_records[0]
+
+
+async def run_email_recon(
+    email: str,
+    timeout: int,
+    hibp_key: str = "",
+    proxy: str | None = None,
+) -> dict:
+    """Perform public Gravatar, MX mail-provider, and optional HIBP recon for an email address."""
+    clean = email.strip().lower()
+    if not EMAIL_RE.fullmatch(clean):
+        return {"error": "Invalid email format."}
+
+    domain = clean.split("@", 1)[1]
+    sha256_hash = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+    md5_hash = hashlib.md5(clean.encode("utf-8")).hexdigest()
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+
+    result: dict = {
+        "email": clean,
+        "domain": domain,
+        "gravatar_avatar_url": f"https://www.gravatar.com/avatar/{md5_hash}?d=404",
+        "gravatar_profile": None,
+        "mx_records": [],
+        "mail_provider": "Unknown",
+        "hibp_breaches": None,
+    }
+
+    async with aiohttp.ClientSession() as session:
+        # Gravatar public JSON
+        try:
+            async with session.get(
+                f"https://en.gravatar.com/{sha256_hash}.json",
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    entry = (data.get("entry") or [None])[0]
+                    if entry:
+                        accounts = [
+                            f"{acc.get('shortname')}: {acc.get('url')}"
+                            for acc in entry.get("accounts", [])
+                        ]
+                        result["gravatar_profile"] = {
+                            "displayName": entry.get("displayName"),
+                            "preferredUsername": entry.get("preferredUsername"),
+                            "currentLocation": entry.get("currentLocation"),
+                            "aboutMe": entry.get("aboutMe"),
+                            "profileUrl": entry.get("profileUrl"),
+                            "accounts": accounts[:8],
+                        }
+        except Exception:
+            pass
+
+        # Domain MX lookup
+        mx = await doh_lookup(session, domain, "MX", timeout, proxy)
+        result["mx_records"] = mx
+        result["mail_provider"] = detect_mail_provider(mx)
+
+        # Optional HIBP check (only if user supplies an API key)
+        key = hibp_key or HIBP_API_KEY
+        if key:
+            try:
+                async with session.get(
+                    f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote_plus(clean)}?truncateResponse=true",
+                    headers={"hibp-api-key": key, "user-agent": "SocialOsintTool-PublicRecon"},
+                    timeout=client_timeout,
+                    proxy=proxy,
+                ) as resp:
+                    if resp.status == 200:
+                        breaches = await resp.json()
+                        result["hibp_breaches"] = [b.get("Name") for b in breaches]
+                    elif resp.status == 404:
+                        result["hibp_breaches"] = []
+            except Exception:
+                pass
+
+    return result
+
+
+def inspect_image_exif(image_path: str) -> dict:
+    """Inspect local image EXIF metadata (camera, software, timestamps, GPS if present)."""
+    if not os.path.exists(image_path):
+        return {"error": f"File not found: {image_path}"}
+
+    try:
+        with Image.open(image_path) as img:
+            info: dict = {
+                "file": os.path.basename(image_path),
+                "format": img.format,
+                "size": f"{img.width}x{img.height}",
+                "exif": {},
+            }
+            raw_exif = img.getexif()
+            if not raw_exif:
+                info["note"] = "No EXIF metadata found in this image."
+                return info
+
+            for tag_id, val in raw_exif.items():
+                tag_name = ExifTags.TAGS.get(tag_id, str(tag_id))
+                if tag_name in ("Make", "Model", "Software", "DateTime", "DateTimeOriginal", "Artist", "Copyright"):
+                    info["exif"][tag_name] = str(val)
+
+            gps_ifd = raw_exif.get_ifd(0x8825)
+            if gps_ifd:
+                info["exif"]["GPS_Present"] = "Yes (embedded GPS tags detected)"
+            return info
+    except Exception as exc:
+        return {"error": f"Unable to read image: {exc}"}
+
+
+def compute_correlations(report: dict) -> list[dict]:
+    """Identify cross-references between discovered public profiles and links."""
+    correlations = []
+    enrich = report.get("public_enrichments", {})
+    gh = enrich.get("github", {})
+    kb = enrich.get("keybase", {})
+    devto = enrich.get("devto", {})
+
+    if kb.get("verified_proofs"):
+        correlations.append({
+            "confidence": "HIGH",
+            "detail": f"Keybase has {len(kb['verified_proofs'])} cryptographically verified public proof(s).",
+        })
+
+    gh_blog = (gh.get("blog") or "").strip().lower().rstrip("/")
+    devto_web = (devto.get("website_url") or "").strip().lower().rstrip("/")
+    if gh_blog and devto_web and gh_blog == devto_web:
+        correlations.append({
+            "confidence": "HIGH",
+            "detail": f"GitHub and Dev.to list the exact same website: {gh.get('blog')}",
+        })
+
+    found_urls = [
+        item["final_url"].lower()
+        for item in report.get("username_recon", [])
+        if item.get("status") == "FOUND"
+    ]
+    for item in report.get("username_recon", []):
+        if item.get("status") != "FOUND":
+            continue
+        pub_links = item.get("metadata", {}).get("public_links", "")
+        for url in found_urls:
+            if url != item["final_url"].lower() and url in pub_links.lower():
+                correlations.append({
+                    "confidence": "HIGH",
+                    "detail": f"{item['platform']} links directly to {url} via rel='me'.",
+                })
+
+    if gh.get("twitter_username"):
+        correlations.append({
+            "confidence": "MEDIUM",
+            "detail": f"GitHub profile links to X/Twitter handle @{gh['twitter_username']}.",
+        })
+
+    return correlations
+
+
+async def run_google_dorks(target: str, is_phone: bool, timeout: int, proxy: str | None = None) -> list:
     """Query Google Custom Search API for publicly indexed mentions of the target."""
     if not GOOGLE_API_KEY or not GOOGLE_CX:
         console.print(
@@ -353,14 +815,9 @@ async def run_google_dorks(target: str, is_phone: bool, timeout: int) -> list:
 
     async with aiohttp.ClientSession() as session:
         for category, query in queries.items():
-            params = {
-                "key": GOOGLE_API_KEY,
-                "cx": GOOGLE_CX,
-                "q": query,
-                "num": 5,
-            }
+            params = {"key": GOOGLE_API_KEY, "cx": GOOGLE_CX, "q": query, "num": 5}
             try:
-                async with session.get(endpoint, params=params, timeout=client_timeout) as resp:
+                async with session.get(endpoint, params=params, timeout=client_timeout, proxy=proxy) as resp:
                     payload = await resp.json()
                     for item in payload.get("items", []):
                         results.append({
@@ -415,6 +872,7 @@ def render_console_report(report: dict) -> None:
     if user_results:
         table = Table(title="Username Reconnaissance (Public Profiles)")
         table.add_column("Handle", style="cyan")
+        table.add_column("Category", style="magenta")
         table.add_column("Platform", style="bold")
         table.add_column("Status")
         table.add_column("URL")
@@ -423,22 +881,72 @@ def render_console_report(report: dict) -> None:
             style = "green" if status == "FOUND" else ("red" if status.startswith("ERROR") else "dim")
             table.add_row(
                 item.get("username", ""),
+                item.get("category", "General"),
                 item["platform"],
                 f"[{style}]{status}[/{style}]",
                 item["final_url"],
             )
         console.print(table)
 
-    gh = report.get("github_public_profile")
-    if gh:
-        gh_table = Table(title="GitHub Public Profile Enrichment")
-        gh_table.add_column("Field", style="cyan")
-        gh_table.add_column("Value")
-        for key in ("login", "name", "bio", "company", "location", "blog", "twitter_username", "email", "public_repos", "followers", "created_at"):
-            val = gh.get(key)
-            if val not in (None, ""):
-                gh_table.add_row(key, str(val))
-        console.print(gh_table)
+    enrich = report.get("public_enrichments", {})
+    if enrich:
+        e_table = Table(title="Public API Enrichments")
+        e_table.add_column("Source", style="cyan")
+        e_table.add_column("Details")
+        for src, data in enrich.items():
+            summary = " | ".join(f"{k}: {v}" for k, v in data.items() if v not in (None, "", []))
+            e_table.add_row(src.upper(), summary[:300])
+        console.print(e_table)
+
+    corrs = report.get("correlations", [])
+    if corrs:
+        c_table = Table(title="Cross-Link Correlations")
+        c_table.add_column("Confidence", style="green")
+        c_table.add_column("Finding")
+        for c in corrs:
+            c_table.add_row(c["confidence"], c["detail"])
+        console.print(c_table)
+
+    dom = report.get("domain_recon")
+    if dom:
+        d_table = Table(title=f"Domain Recon: {dom['domain']}")
+        d_table.add_column("Section", style="cyan")
+        d_table.add_column("Data")
+        d_table.add_row("DNS A", ", ".join(dom["dns"].get("A", [])) or "None")
+        d_table.add_row("DNS MX", ", ".join(dom["dns"].get("MX", [])) or "None")
+        d_table.add_row("RDAP", json.dumps(dom.get("rdap", {}))[:240])
+        d_table.add_row("Subdomains (crt.sh)", ", ".join(dom.get("subdomains", [])[:10]) or "None")
+        console.print(d_table)
+
+    email_r = report.get("email_recon")
+    if email_r:
+        em_table = Table(title="Email Public Recon")
+        em_table.add_column("Field", style="cyan")
+        em_table.add_column("Value")
+        if "error" in email_r:
+            em_table.add_row("Error", f"[red]{email_r['error']}[/red]")
+        else:
+            em_table.add_row("Email", email_r["email"])
+            em_table.add_row("Mail Provider", email_r["mail_provider"])
+            em_table.add_row("Gravatar", json.dumps(email_r.get("gravatar_profile")) if email_r.get("gravatar_profile") else "No public Gravatar profile")
+            if email_r.get("hibp_breaches") is not None:
+                em_table.add_row("HIBP Breaches", ", ".join(email_r["hibp_breaches"]) or "None")
+        console.print(em_table)
+
+    exif = report.get("image_exif")
+    if exif:
+        ex_table = Table(title="Local Image EXIF Inspector")
+        ex_table.add_column("Tag", style="cyan")
+        ex_table.add_column("Value")
+        if "error" in exif:
+            ex_table.add_row("Error", f"[red]{exif['error']}[/red]")
+        else:
+            ex_table.add_row("File", f"{exif['file']} ({exif['format']}, {exif['size']})")
+            if exif.get("note"):
+                ex_table.add_row("Note", exif["note"])
+            for k, v in exif.get("exif", {}).items():
+                ex_table.add_row(k, str(v))
+        console.print(ex_table)
 
     dorks = report.get("google_dorks", [])
     if dorks:
@@ -477,7 +985,6 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
         json.dump(report, f, indent=2)
 
     esc = html.escape
-
     user_rows = []
     for item in report.get("username_recon", []):
         status_cls = "found" if item["status"] == "FOUND" else "muted"
@@ -488,32 +995,21 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
         user_rows.append(
             f"<tr>"
             f"<td>{esc(item.get('username', ''))}</td>"
+            f"<td>{esc(item.get('category', ''))}</td>"
             f"<td>{esc(item['platform'])}</td>"
             f"<td class='{status_cls}'>{esc(item['status'])}</td>"
             f"<td><a href='{esc(item['final_url'])}' target='_blank' rel='noopener'>{esc(item['final_url'])}</a>{meta_str}</td>"
             f"</tr>"
         )
 
-    gh = report.get("github_public_profile")
-    if gh:
-        gh_items = "".join(
-            f"<li><strong>{esc(k)}:</strong> {esc(str(v))}</li>"
-            for k, v in gh.items()
-            if v not in (None, "")
-        )
-        gh_block = f"<ul>{gh_items}</ul>"
-    else:
-        gh_block = "<p class='muted'>No public GitHub profile enrichment available.</p>"
-
-    dork_rows = []
-    for d in report.get("google_dorks", []):
-        dork_rows.append(
-            f"<tr>"
-            f"<td>{esc(d['category'])}</td>"
-            f"<td><a href='{esc(d['link'])}' target='_blank' rel='noopener'>{esc(d['title'])}</a></td>"
-            f"<td>{esc(d['snippet'])}</td>"
-            f"</tr>"
-        )
+    enrich_json = esc(json.dumps(report.get("public_enrichments", {}), indent=2))
+    domain_json = esc(json.dumps(report.get("domain_recon") or {}, indent=2))
+    email_json = esc(json.dumps(report.get("email_recon") or {}, indent=2))
+    exif_json = esc(json.dumps(report.get("image_exif") or {}, indent=2))
+    corr_rows = "".join(
+        f"<li><strong>[{esc(c['confidence'])}]</strong> {esc(c['detail'])}</li>"
+        for c in report.get("correlations", [])
+    )
 
     phone = report.get("phone_recon", {})
     if not phone:
@@ -545,7 +1041,7 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
     th, td {{ padding: 0.65rem 0.75rem; border-bottom: 1px solid #1f2937; text-align: left; vertical-align: top; }}
     th {{ background: #0f172a; color: #93c5fd; }}
     a {{ color: #7dd3fc; text-decoration: none; }}
-    a:hover {{ text-decoration: underline; }}
+    pre {{ background: #0f172a; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }}
     .found {{ color: #4ade80; font-weight: 700; }}
     .muted {{ color: #94a3b8; }}
     .err {{ color: #f87171; }}
@@ -558,28 +1054,21 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
   <section>
     <h2>Username Reconnaissance</h2>
     <table>
-      <thead><tr><th>Handle</th><th>Platform</th><th>Status</th><th>Resolved URL &amp; Metadata</th></tr></thead>
-      <tbody>{''.join(user_rows) or '<tr><td colspan="4" class="muted">No username reconnaissance run.</td></tr>'}</tbody>
+      <thead><tr><th>Handle</th><th>Category</th><th>Platform</th><th>Status</th><th>Resolved URL &amp; Metadata</th></tr></thead>
+      <tbody>{''.join(user_rows) or '<tr><td colspan="5" class="muted">No username reconnaissance run.</td></tr>'}</tbody>
     </table>
   </section>
 
   <section>
-    <h2>GitHub Public Profile Enrichment</h2>
-    {gh_block}
+    <h2>Cross-Link Correlations</h2>
+    <ul>{corr_rows or '<li class="muted">No cross-link correlations detected.</li>'}</ul>
   </section>
 
-  <section>
-    <h2>Search Engine Dorks</h2>
-    <table>
-      <thead><tr><th>Category</th><th>Result</th><th>Snippet</th></tr></thead>
-      <tbody>{''.join(dork_rows) or '<tr><td colspan="3" class="muted">No dork results returned.</td></tr>'}</tbody>
-    </table>
-  </section>
-
-  <section>
-    <h2>Phone Reconnaissance</h2>
-    {phone_block}
-  </section>
+  <section><h2>Public API Enrichments</h2><pre>{enrich_json}</pre></section>
+  <section><h2>Domain Recon</h2><pre>{domain_json}</pre></section>
+  <section><h2>Email Recon</h2><pre>{email_json}</pre></section>
+  <section><h2>Local Image EXIF</h2><pre>{exif_json}</pre></section>
+  <section><h2>Phone Reconnaissance</h2>{phone_block}</section>
 </body>
 </html>"""
 
@@ -590,13 +1079,19 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Single-File CLI OSINT Reconnaissance Tool (Public Data Only)")
+    parser = argparse.ArgumentParser(description="CLI OSINT Reconnaissance Tool (Public Data Only)")
     parser.add_argument("-u", "--username", help="Target username or handle")
     parser.add_argument("-p", "--phone", help="Target phone number in E.164 format (e.g., +919876543210)")
+    parser.add_argument("-d", "--domain", help="Target domain for DNS/RDAP/crt.sh recon (e.g., example.com)")
+    parser.add_argument("-e", "--email", help="Target email for Gravatar/MX/optional HIBP recon")
+    parser.add_argument("--image", help="Local image path to inspect EXIF metadata")
+    parser.add_argument("--category", choices=["Social", "Developer", "Creator", "Gaming"], help="Filter platforms by category")
     parser.add_argument("-s", "--sites", default=None, help="Optional external sites.json file to override built-in list")
     parser.add_argument("-o", "--output-dir", default="reports", help="Directory for JSON/HTML reports (default: reports)")
     parser.add_argument("-c", "--concurrency", type=int, default=8, help="Max concurrent requests (default: 8)")
     parser.add_argument("-t", "--timeout", type=int, default=12, help="HTTP request timeout in seconds (default: 12)")
+    parser.add_argument("--proxy", default=None, help="Optional HTTP/SOCKS proxy URL (e.g., http://127.0.0.1:8080)")
+    parser.add_argument("--hibp-key", default="", help="Optional Have I Been Pwned API key for email breach check")
     parser.add_argument("--permutations", action="store_true", help="Also check common handle variations")
     parser.add_argument("--no-meta", action="store_true", help="Skip HTML metadata and public link extraction")
     parser.add_argument("--no-dorks", action="store_true", help="Skip Google Custom Search API dorks")
@@ -605,14 +1100,18 @@ def parse_args() -> argparse.Namespace:
 
 
 async def async_main(args: argparse.Namespace) -> None:
-    if not args.username and not args.phone:
-        console.print("[red]Provide at least --username (-u) or --phone (-p). Use --help for options.[/red]")
+    if not any([args.username, args.phone, args.domain, args.email, args.image]):
+        console.print("[red]Provide at least one target (-u, -p, -d, -e, or --image). Use --help for options.[/red]")
         return
 
     report: dict = {
         "generated_at_utc": datetime.now(dt_timezone.utc).isoformat(),
         "username_recon": [],
-        "github_public_profile": None,
+        "public_enrichments": {},
+        "correlations": [],
+        "domain_recon": None,
+        "email_recon": None,
+        "image_exif": None,
         "google_dorks": [],
         "phone_recon": {},
     }
@@ -621,7 +1120,7 @@ async def async_main(args: argparse.Namespace) -> None:
 
     if args.username:
         target_parts.append(args.username)
-        sites = load_sites(args.sites)
+        sites = load_sites(args.sites, args.category)
         handles = generate_username_variants(args.username) if args.permutations else [args.username]
         console.print(f"[cyan]Running public username recon across {len(sites)} platforms ({len(handles)} handle(s))...[/cyan]")
         report["username_recon"] = await run_username_recon(
@@ -630,17 +1129,34 @@ async def async_main(args: argparse.Namespace) -> None:
             concurrency=args.concurrency,
             timeout=args.timeout,
             extract_meta=not args.no_meta,
+            proxy=args.proxy,
         )
-        report["github_public_profile"] = await fetch_github_public_profile(args.username, args.timeout)
+        report["public_enrichments"] = await fetch_public_enrichments(args.username, args.timeout, proxy=args.proxy)
+        report["correlations"] = compute_correlations(report)
         if not args.no_dorks:
-            report["google_dorks"].extend(await run_google_dorks(args.username, is_phone=False, timeout=args.timeout))
+            report["google_dorks"].extend(await run_google_dorks(args.username, is_phone=False, timeout=args.timeout, proxy=args.proxy))
+
+    if args.domain:
+        target_parts.append(args.domain)
+        console.print(f"[cyan]Running public domain recon for {args.domain}...[/cyan]")
+        report["domain_recon"] = await run_domain_recon(args.domain, args.timeout, proxy=args.proxy)
+
+    if args.email:
+        target_parts.append(args.email)
+        console.print(f"[cyan]Running public email recon for {args.email}...[/cyan]")
+        report["email_recon"] = await run_email_recon(args.email, args.timeout, hibp_key=args.hibp_key, proxy=args.proxy)
+
+    if args.image:
+        target_parts.append(os.path.basename(args.image))
+        console.print(f"[cyan]Inspecting local image EXIF for {args.image}...[/cyan]")
+        report["image_exif"] = inspect_image_exif(args.image)
 
     if args.phone:
         target_parts.append(args.phone)
         console.print("[cyan]Running phone number metadata recon...[/cyan]")
         report["phone_recon"] = run_phone_recon(args.phone)
         if not args.no_dorks:
-            report["google_dorks"].extend(await run_google_dorks(args.phone, is_phone=True, timeout=args.timeout))
+            report["google_dorks"].extend(await run_google_dorks(args.phone, is_phone=True, timeout=args.timeout, proxy=args.proxy))
 
     render_console_report(report)
 
