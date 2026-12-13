@@ -259,10 +259,20 @@ object OsintEngine {
         val doc = Jsoup.parse(html)
         val meta = linkedMapOf<String, String>()
 
-        for (prop in listOf("og:title", "og:description")) {
+        for (prop in listOf("og:title", "og:description", "description")) {
             val el = doc.selectFirst("meta[property=$prop]") ?: doc.selectFirst("meta[name=$prop]")
             val content = el?.attr("content")?.trim()
-            if (!content.isNullOrEmpty()) meta[prop] = content.take(200)
+            if (!content.isNullOrEmpty() && (prop != "description" || !meta.containsKey("og:description"))) {
+                meta[prop] = content.take(240)
+            }
+        }
+
+        val descText = meta["og:description"] ?: meta["description"] ?: ""
+        val igStatsRegex = Regex("""([\d.,]+[KMBkmb]?)\s+Followers?,\s*([\d.,]+[KMBkmb]?)\s+Following,\s*([\d.,]+[KMBkmb]?)\s+Posts?""", RegexOption.IGNORE_CASE)
+        igStatsRegex.find(descText)?.let { m ->
+            meta["public_followers"] = m.groupValues[1]
+            meta["public_following"] = m.groupValues[2]
+            meta["public_posts"] = m.groupValues[3]
         }
 
         val title = doc.title().trim()

@@ -203,6 +203,10 @@ BUILTIN_SITES = {
 
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+IG_STATS_RE = re.compile(
+    r"([\d.,]+[KMBkmb]?)\s+Followers?,\s*([\d.,]+[KMBkmb]?)\s+Following,\s*([\d.,]+[KMBkmb]?)\s+Posts?",
+    re.IGNORECASE,
+)
 
 
 def load_sites(sites_path: str | None, category: str | None = None) -> dict:
@@ -255,6 +259,13 @@ def extract_metadata(raw_html: str) -> dict:
 
     if soup.title and soup.title.string:
         meta["page_title"] = soup.title.string.strip()[:160]
+
+    desc_text = meta.get("og:description") or meta.get("description") or ""
+    ig_match = IG_STATS_RE.search(desc_text)
+    if ig_match:
+        meta["public_followers"] = ig_match.group(1)
+        meta["public_following"] = ig_match.group(2)
+        meta["public_posts"] = ig_match.group(3)
 
     rel_me_links = []
     for link in soup.find_all("a", rel=lambda v: v and "me" in v):
@@ -944,12 +955,21 @@ def render_console_report(report: dict) -> None:
         for item in user_results:
             status = item["status"]
             style = "green" if status == "FOUND" else ("red" if status.startswith("ERROR") else "dim")
+            meta = item.get("metadata") or {}
+            stats_parts = []
+            if meta.get("public_followers"):
+                stats_parts.append(
+                    f"Followers: {meta['public_followers']} | Following: {meta.get('public_following', '?')} | Posts: {meta.get('public_posts', '?')}"
+                )
+            elif meta.get("og:description"):
+                stats_parts.append(meta["og:description"][:90])
+            url_col = item["final_url"] + (f"\n[dim]{' | '.join(stats_parts)}[/dim]" if stats_parts else "")
             table.add_row(
                 item.get("username", ""),
                 item.get("category", "General"),
                 item["platform"],
                 f"[{style}]{status}[/{style}]",
-                item["final_url"],
+                url_col,
             )
         console.print(table)
 
