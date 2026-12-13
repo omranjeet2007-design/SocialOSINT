@@ -3,6 +3,8 @@ package com.socialosint.tool
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
@@ -52,8 +54,11 @@ data class UsernameMatch(
     val platform: String,
     val category: String,
     val status: String,
+    val confidence: String,
     val finalUrl: String,
     val isFound: Boolean,
+    val isUnverified: Boolean = false,
+    val reason: String? = null,
     val metadata: Map<String, String> = emptyMap()
 )
 
@@ -232,6 +237,58 @@ object OsintEngine {
         }.awaitAll()
     }
 
+    private val soft404Phrases = listOf(
+        "isn't available",
+        "is not available",
+        "doesn't exist",
+        "does not exist",
+        "page not found",
+        "user not found",
+        "profile could not be found",
+        "nobody on reddit goes by that name",
+        "no such user",
+        "this account doesn't exist",
+        "sorry, this page isn't available"
+    )
+    private val loginWallMarkers = listOf("/accounts/login", "/login", "/users/sign_in", "/challenge")
+
+    private fun computeAvatarAHash(avatarUrl: String): String? {
+        if (!avatarUrl.startsWith("http://") && !avatarUrl.startsWith("https://")) return null
+        return try {
+            val req = Request.Builder().url(avatarUrl).header("User-Agent", userAgents.random()).build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code != 200) return null
+                val bytes = resp.body?.bytes() ?: return null
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+                val scaled = Bitmap.createScaledBitmap(bmp, 8, 8, true)
+                val pixels = IntArray(64)
+                scaled.getPixels(pixels, 0, 8, 0, 0, 8, 8)
+                val grays = pixels.map { px ->
+                    (Color.red(px) * 299 + Color.green(px) * 587 + Color.blue(px) * 114) / 1000
+                }
+                val avg = grays.average()
+                var hash = 0L
+                grays.forEachIndexed { idx, g ->
+                    if (g >= avg) hash = hash or (1L shl (63 - idx))
+                }
+                bmp.recycle()
+                scaled.recycle()
+                java.lang.Long.toHexString(hash).padStart(16, '0')
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun hammingDistanceHex(h1: String, h2: String): Int {
+        return try {
+            val x = java.lang.Long.parseUnsignedLong(h1, 16) xor java.lang.Long.parseUnsignedLong(h2, 16)
+            java.lang.Long.bitCount(x)
+        } catch (_: Exception) {
+            64
+        }
+    }
+
     private suspend fun checkSite(
         handle: String,
         encodedHandle: String,
@@ -239,6 +296,7 @@ object OsintEngine {
         extractMeta: Boolean
     ): UsernameMatch {
         val targetUrl = site.urlTemplate.replace("{}", encodedHandle)
+        val handleLow = handle.trim().lowercase(Locale.US)
         var lastError = "Request failed"
 
         for (attempt in 0..1) {
@@ -253,6 +311,7 @@ object OsintEngine {
                 client.newCall(request).execute().use { resp ->
                     val code = resp.code
                     val finalUrl = resp.request.url.toString()
+                    val finalLow = finalUrl.lowercase(Locale.US)
 
                     if ((code == 429 || code == 503) && attempt == 0) {
                         val retryAfter = resp.header("Retry-After")?.toLongOrNull()?.coerceAtMost(8L) ?: 2L
@@ -260,22 +319,84 @@ object OsintEngine {
                         return@use
                     }
 
-                    if (site.redirectContains != null && finalUrl.contains(site.redirectContains)) {
-                        return UsernameMatch(handle, site.name, site.category, "NOT_FOUND (Login Redirect)", finalUrl, false)
+                    if ((site.redirectContains != null && finalUrl.contains(site.redirectContains)) ||
+                        loginWallMarkers.any { it in finalLow }
+                    ) {
+                        return UsernameMatch(
+                            handle, site.name, site.category,
+                            status = "UNVERIFIED",
+                            confidence = "LOW",
+                            finalUrl = finalUrl,
+                            isFound = false,
+                            isUnverified = true,
+                            reason = "Login or challenge redirect"
+                        )
+                    }
+
+                    if (code in listOf(401, 403, 429)) {
+                        return UsernameMatch(
+                            handle, site.name, site.category,
+                            status = "UNVERIFIED",
+                            confidence = "LOW",
+                            finalUrl = finalUrl,
+                            isFound = false,
+                            isUnverified = true,
+                            reason = "HTTP $code auth gate or rate limit"
+                        )
                     }
 
                     val body = resp.body?.string().orEmpty()
-                    val found = code == 200 && (site.errorText == null || !body.contains(site.errorText))
-                    val metadata = if (found && extractMeta) extractMetadata(body) else emptyMap()
+                    val bodyLow = body.lowercase(Locale.US)
+                    val isSoft404 = code != 200 ||
+                        (site.errorText != null && bodyLow.contains(site.errorText.lowercase(Locale.US))) ||
+                        soft404Phrases.any { it in bodyLow }
+
+                    if (isSoft404) {
+                        return UsernameMatch(
+                            handle, site.name, site.category,
+                            status = "NOT_FOUND ($code)",
+                            confidence = "LOW",
+                            finalUrl = finalUrl,
+                            isFound = false,
+                            reason = "HTTP $code or soft-404 signature"
+                        )
+                    }
+
+                    val metadata = if (extractMeta) extractMetadata(body) else emptyMap()
+                    val ogTitleLow = metadata["og:title"]?.lowercase(Locale.US).orEmpty()
+                    val canonicalLow = metadata["canonical_url"]?.lowercase(Locale.US).orEmpty()
+                    val titleLow = metadata["title"]?.lowercase(Locale.US).orEmpty()
+
+                    val signatureMatch = handleLow in ogTitleLow || handleLow in canonicalLow
+                    val urlOrTitleMatch = handleLow in finalLow || handleLow in titleLow
+
+                    if (!signatureMatch && !urlOrTitleMatch) {
+                        return UsernameMatch(
+                            handle, site.name, site.category,
+                            status = "NOT_FOUND",
+                            confidence = "LOW",
+                            finalUrl = finalUrl,
+                            isFound = false,
+                            reason = "Username absent from og:title, canonical URL, and final URL"
+                        )
+                    }
+
+                    val enrichedMeta = metadata.toMutableMap()
+                    enrichedMeta["avatar_url"]?.let { avatarUrl ->
+                        computeAvatarAHash(avatarUrl)?.let { ahash ->
+                            enrichedMeta["avatar_ahash"] = ahash
+                        }
+                    }
 
                     return UsernameMatch(
                         handle = handle,
                         platform = site.name,
                         category = site.category,
-                        status = if (found) "FOUND" else "NOT_FOUND ($code)",
+                        status = "FOUND",
+                        confidence = if (signatureMatch) "HIGH" else "MEDIUM",
                         finalUrl = finalUrl,
-                        isFound = found,
-                        metadata = metadata
+                        isFound = true,
+                        metadata = enrichedMeta
                     )
                 }
             } catch (e: Exception) {
@@ -284,20 +405,27 @@ object OsintEngine {
             }
         }
 
-        return UsernameMatch(handle, site.name, site.category, "ERROR ($lastError)", targetUrl, false)
+        return UsernameMatch(handle, site.name, site.category, "ERROR ($lastError)", "LOW", targetUrl, false)
     }
 
     private fun extractMetadata(html: String): Map<String, String> {
         val doc = Jsoup.parse(html)
         val meta = linkedMapOf<String, String>()
 
-        for (prop in listOf("og:title", "og:description", "description")) {
+        for (prop in listOf("og:title", "og:description", "og:image", "description")) {
             val el = doc.selectFirst("meta[property=$prop]") ?: doc.selectFirst("meta[name=$prop]")
             val content = el?.attr("content")?.trim()
             if (!content.isNullOrEmpty() && (prop != "description" || !meta.containsKey("og:description"))) {
                 meta[prop] = content.take(240)
             }
         }
+
+        meta["og:image"]?.let { meta["avatar_url"] = it }
+        doc.selectFirst("link[rel~=\\bcanonical\\b]")?.attr("href")?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            meta["canonical_url"] = it.take(240)
+        }
+        meta["og:title"]?.let { meta["display_name"] = it.substringBefore("(").trim().take(120) }
+        (meta["og:description"] ?: meta["description"])?.let { meta["bio"] = it }
 
         val descText = meta["og:description"] ?: meta["description"] ?: ""
         val igStatsRegex = Regex("""([\d.,]+[KMBkmb]?)\s+Followers?,\s*([\d.,]+[KMBkmb]?)\s+Following,\s*([\d.,]+[KMBkmb]?)\s+Posts?""", RegexOption.IGNORE_CASE)
@@ -774,13 +902,38 @@ object OsintEngine {
         gh["twitter_username"]?.let {
             findings.add(CorrelationFinding("MEDIUM", "GitHub profile links to X/Twitter @$it"))
         }
-        val foundUrls = matches.filter { it.isFound }.map { it.finalUrl.lowercase(Locale.US) }
-        matches.filter { it.isFound }.forEach { m ->
-            val links = m.metadata["public_links"]?.lowercase(Locale.US).orEmpty()
+        val foundMatches = matches.filter { it.isFound }
+        val foundUrls = foundMatches.map { it.finalUrl.lowercase(Locale.US) }
+        foundMatches.forEach { m ->
+            val links = ((m.metadata["public_links"] ?: "") + " " + (m.metadata["ld_sameAs"] ?: "")).lowercase(Locale.US)
             foundUrls.filter { it != m.finalUrl.lowercase(Locale.US) && links.contains(it) }
                 .forEach { target ->
-                    findings.add(CorrelationFinding("HIGH", "${m.platform} links directly to $target via rel='me'"))
+                    findings.add(CorrelationFinding("HIGH", "${m.platform} links directly to $target."))
                 }
+        }
+        for (i in foundMatches.indices) {
+            val b1 = foundMatches[i].metadata["bio"]?.trim()?.lowercase(Locale.US).orEmpty()
+            if (b1.length >= 18) {
+                for (j in i + 1 until foundMatches.size) {
+                    val b2 = foundMatches[j].metadata["bio"]?.trim()?.lowercase(Locale.US).orEmpty()
+                    if (b2.length >= 18 && (b1 == b2 || b1.take(32) in b2 || b2.take(32) in b1)) {
+                        findings.add(
+                            CorrelationFinding("HIGH", "Matching bio text on ${foundMatches[i].platform} and ${foundMatches[j].platform}")
+                        )
+                    }
+                }
+            }
+            val h1 = foundMatches[i].metadata["avatar_ahash"]
+            if (h1 != null) {
+                for (j in i + 1 until foundMatches.size) {
+                    val h2 = foundMatches[j].metadata["avatar_ahash"]
+                    if (h2 != null && hammingDistanceHex(h1, h2) <= 4) {
+                        findings.add(
+                            CorrelationFinding("HIGH", "Identical/matching avatar perceptual hash on ${foundMatches[i].platform} and ${foundMatches[j].platform}")
+                        )
+                    }
+                }
+            }
         }
         return findings
     }
@@ -795,6 +948,7 @@ object OsintEngine {
                     put("category", m.category)
                     put("platform", m.platform)
                     put("status", m.status)
+                    put("confidence", m.confidence)
                     put("final_url", m.finalUrl)
                     put("metadata", JSONObject(m.metadata))
                 })

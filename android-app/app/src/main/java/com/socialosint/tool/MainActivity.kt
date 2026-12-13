@@ -4,10 +4,17 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.webkit.CookieManager
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.browser.customtabs.CustomTabsClient
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -134,6 +141,25 @@ private fun loadHistoryEntries(context: Context): List<Pair<String, String>> {
     }
 }
 
+private fun openIsolatedUrl(context: Context, url: String, onFallbackWebView: (String) -> Unit) {
+    try {
+        val pkg = CustomTabsClient.getPackageName(context, null)
+        if (pkg != null) {
+            val builder = CustomTabsIntent.Builder()
+            val method = builder.javaClass.methods.firstOrNull { it.name == "setEphemeralBrowsingEnabled" }
+            if (method != null) {
+                method.invoke(builder, true)
+                val customTabsIntent = builder.build()
+                customTabsIntent.intent.setPackage(pkg)
+                customTabsIntent.launchUrl(context, Uri.parse(url))
+                return
+            }
+        }
+    } catch (_: Exception) {
+    }
+    onFallbackWebView(url)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OsintScreen() {
@@ -147,13 +173,14 @@ fun OsintScreen() {
     var ipInput by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     var usePermutations by remember { mutableStateOf(false) }
-    var foundOnly by remember { mutableStateOf(false) }
+    var showNotFound by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<OsintReport?>(null) }
     var showVault by remember { mutableStateOf(false) }
     var vaultItems by remember { mutableStateOf<List<SavedTargetDossier>>(emptyList()) }
     var selectedDossier by remember { mutableStateOf<SavedTargetDossier?>(null) }
     var previewMatch by remember { mutableStateOf<UsernameMatch?>(null) }
+    var isolatedWebUrl by remember { mutableStateOf<String?>(null) }
     var showApiKeys by remember { mutableStateOf(false) }
     var apiKeys by remember { mutableStateOf(OsintEngine.loadApiKeys(context)) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
@@ -237,7 +264,7 @@ fun OsintScreen() {
         AlertDialog(
             onDismissRequest = { showApiKeys = false },
             containerColor = CardBg,
-            title = { Text("API Keys (Encrypted Storage)", color = AccentBlue) },
+            title = { Text("Settings > API Keys", color = AccentBlue) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -277,6 +304,41 @@ fun OsintScreen() {
         )
     }
 
+    if (isolatedWebUrl != null) {
+        val targetUrl = isolatedWebUrl!!
+        AlertDialog(
+            onDismissRequest = { isolatedWebUrl = null },
+            containerColor = CardBg,
+            title = { Text("Isolated Private View (No Cookies)", color = AccentBlue, fontSize = 15.sp) },
+            text = {
+                AndroidView(
+                    factory = { ctx ->
+                        CookieManager.getInstance().apply {
+                            removeAllCookies(null)
+                            setAcceptCookie(false)
+                        }
+                        WebStorage.getInstance().deleteAllData()
+                        WebView(ctx).apply {
+                            clearCache(true)
+                            clearHistory()
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = false
+                            settings.databaseEnabled = false
+                            webViewClient = WebViewClient()
+                            loadUrl(targetUrl)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(420.dp)
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { isolatedWebUrl = null }) {
+                    Text("Close", color = AccentBlue)
+                }
+            }
+        )
+    }
+
     if (previewMatch != null) {
         val m = previewMatch!!
         AlertDialog(
@@ -288,7 +350,12 @@ fun OsintScreen() {
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Status: ${m.status}", color = if (m.isFound) FoundGreen else MutedText, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Status: ${m.status} • Confidence: ${m.confidence}",
+                        color = if (m.isFound) FoundGreen else Color(0xFFFACC15),
+                        fontWeight = FontWeight.Bold
+                    )
+                    m.reason?.let { Text("Note: $it", color = MutedText, fontSize = 12.sp) }
                     Text("Public URL: ${m.finalUrl}", color = AccentBlue, fontSize = 12.sp)
                     Text(
                         "Fetched without your personal app login (unauthenticated public view).",
@@ -307,11 +374,14 @@ fun OsintScreen() {
             confirmButton = {
                 Button(
                     onClick = {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.finalUrl)))
+                        previewMatch = null
+                        openIsolatedUrl(context, m.finalUrl) { fallbackUrl ->
+                            isolatedWebUrl = fallbackUrl
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
                 ) {
-                    Text("Open External", fontWeight = FontWeight.Bold)
+                    Text("Open in Private Tab", fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
@@ -552,8 +622,8 @@ fun OsintScreen() {
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Show FOUND profiles only", color = Color(0xFFE2E8F0), fontSize = 14.sp)
-                            Switch(checked = foundOnly, onCheckedChange = { foundOnly = it })
+                            Text("Show failed / not-found checks", color = Color(0xFFE2E8F0), fontSize = 14.sp)
+                            Switch(checked = showNotFound, onCheckedChange = { showNotFound = it })
                         }
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -774,49 +844,85 @@ fun OsintScreen() {
                 }
             }
 
-            val visibleMatches = report?.usernameMatches?.filter { !foundOnly || it.isFound }.orEmpty()
-            if (visibleMatches.isNotEmpty()) {
+            val allMatches = report?.usernameMatches.orEmpty()
+            val verifiedMatches = allMatches.filter { it.isFound }
+            val unverifiedMatches = allMatches.filter { it.isUnverified }
+            val failedMatches = if (showNotFound) allMatches.filter { !it.isFound && !it.isUnverified } else emptyList()
+
+            if (verifiedMatches.isNotEmpty()) {
                 item {
-                    SectionHeader("Username Recon (${visibleMatches.count { it.isFound }} found)")
+                    SectionHeader("Verified Matches (${verifiedMatches.size})")
                 }
-                items(visibleMatches) { item ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = CardBg),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth().clickable {
-                            previewMatch = item
-                        }
-                    ) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    "${item.platform} • ${item.category} (${item.handle})",
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFFE2E8F0)
-                                )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        item.status,
-                                        color = if (item.isFound) FoundGreen else MutedText,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontSize = 12.sp
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Icon(Icons.Default.OpenInNew, contentDescription = "Open", tint = AccentBlue, modifier = Modifier.height(16.dp).width(16.dp))
-                                }
-                            }
-                            Text(item.finalUrl, color = AccentBlue, fontSize = 12.sp)
-                            item.metadata.forEach { (k, v) ->
-                                Text("$k: $v", color = MutedText, fontSize = 12.sp)
-                            }
-                        }
-                    }
+                items(verifiedMatches) { item ->
+                    MatchResultCard(item) { previewMatch = item }
                 }
             }
+
+            if (unverifiedMatches.isNotEmpty()) {
+                item {
+                    SectionHeader("Needs Manual Review - Login-Walled (${unverifiedMatches.size})")
+                }
+                items(unverifiedMatches) { item ->
+                    MatchResultCard(item) { previewMatch = item }
+                }
+            }
+
+            if (failedMatches.isNotEmpty()) {
+                item {
+                    SectionHeader("Not Found / Soft-404 (${failedMatches.size})")
+                }
+                items(failedMatches) { item ->
+                    MatchResultCard(item) { previewMatch = item }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchResultCard(item: UsernameMatch, onClick: () -> Unit) {
+    val badgeColor = when {
+        item.isFound -> FoundGreen
+        item.isUnverified -> Color(0xFFFACC15)
+        else -> MutedText
+    }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth().clickable { onClick() }
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "${item.platform} • ${item.category} (${item.handle})",
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFE2E8F0)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${item.status} [${item.confidence}]",
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Default.OpenInNew, contentDescription = "Preview", tint = AccentBlue, modifier = Modifier.height(16.dp).width(16.dp))
+                }
+            }
+            Text(item.finalUrl, color = AccentBlue, fontSize = 12.sp)
+            item.reason?.let { Text(it, color = MutedText, fontSize = 11.sp) }
+            item.metadata["public_followers"]?.let { flw ->
+                Text(
+                    "Followers: $flw | Following: ${item.metadata["public_following"] ?: "?"} | Posts: ${item.metadata["public_posts"] ?: "?"}",
+                    color = FoundGreen,
+                    fontSize = 12.sp
+                )
+            }
+            item.metadata["bio"]?.let { Text(it, color = MutedText, fontSize = 12.sp) }
         }
     }
 }

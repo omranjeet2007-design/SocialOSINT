@@ -210,6 +210,20 @@ IG_STATS_RE = re.compile(
     r"([\d.,]+[KMBkmb]?)\s+Followers?,\s*([\d.,]+[KMBkmb]?)\s+Following,\s*([\d.,]+[KMBkmb]?)\s+Posts?",
     re.IGNORECASE,
 )
+SOFT_404_PHRASES = (
+    "isn't available",
+    "is not available",
+    "doesn't exist",
+    "does not exist",
+    "page not found",
+    "user not found",
+    "profile could not be found",
+    "nobody on reddit goes by that name",
+    "no such user",
+    "this account doesn't exist",
+    "sorry, this page isn't available",
+)
+LOGIN_WALL_MARKERS = ("/accounts/login", "/login", "/users/sign_in", "/challenge")
 
 
 def load_sites(sites_path: str | None, category: str | None = None) -> dict:
@@ -247,7 +261,7 @@ def generate_username_variants(username: str) -> list[str]:
 
 
 def extract_metadata(raw_html: str) -> dict:
-    """Extract OpenGraph tags, page title, and publicly listed rel=me / mailto links."""
+    """Extract structured OpenGraph, JSON-LD, canonical URL, and public profile metadata."""
     soup = BeautifulSoup(raw_html, "html.parser")
     meta = {}
 
@@ -256,12 +270,24 @@ def extract_metadata(raw_html: str) -> dict:
         if tag and tag.get("content"):
             meta[prop] = tag["content"].strip()[:300]
 
+    if "og:image" in meta:
+        meta["avatar_url"] = meta["og:image"]
+
+    canonical_tag = soup.find("link", attrs={"rel": lambda v: v and "canonical" in v})
+    if canonical_tag and canonical_tag.get("href"):
+        meta["canonical_url"] = canonical_tag["href"].strip()[:300]
+
     desc_tag = soup.find("meta", attrs={"name": "description"})
     if desc_tag and desc_tag.get("content") and "og:description" not in meta:
         meta["description"] = desc_tag["content"].strip()[:300]
 
     if soup.title and soup.title.string:
         meta["page_title"] = soup.title.string.strip()[:160]
+
+    if meta.get("og:title"):
+        meta["display_name"] = meta["og:title"].split("(")[0].strip()[:120]
+    if meta.get("og:description") or meta.get("description"):
+        meta["bio"] = (meta.get("og:description") or meta.get("description"))[:240]
 
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw_json = (script.string or "").strip()
@@ -351,6 +377,42 @@ async def fetch_with_retry(
                 raise last_exc
 
 
+async def compute_avatar_ahash(
+    session: aiohttp.ClientSession,
+    avatar_url: str,
+    timeout: int,
+    proxy: str | None = None,
+) -> str | None:
+    """Compute an 8x8 average perceptual hash (aHash) for a public avatar image."""
+    if not avatar_url or not avatar_url.startswith(("http://", "https://")):
+        return None
+    try:
+        from io import BytesIO
+        async with session.get(
+            avatar_url,
+            timeout=aiohttp.ClientTimeout(total=min(timeout, 8)),
+            proxy=proxy,
+        ) as resp:
+            if resp.status != 200:
+                return None
+            raw = await resp.read()
+        with Image.open(BytesIO(raw)) as img:
+            gray = img.convert("L").resize((8, 8), Image.Resampling.LANCZOS)
+            pixels = list(gray.getdata())
+            avg = sum(pixels) / len(pixels)
+            bits = "".join("1" if p >= avg else "0" for p in pixels)
+            return f"{int(bits, 2):016x}"
+    except Exception:
+        return None
+
+
+def hamming_distance_hex(h1: str, h2: str) -> int:
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except Exception:
+        return 64
+
+
 async def check_username_site(
     session: aiohttp.ClientSession,
     semaphore: asyncio.Semaphore,
@@ -361,40 +423,109 @@ async def check_username_site(
     extract_meta: bool,
     proxy: str | None,
 ) -> dict:
-    """Check whether a public profile exists for a username on a given platform."""
+    """Validate public profile existence using signature checks, soft-404 filtering, and login-wall detection."""
     target_url = config["url"].format(quote_plus(username))
     category = config.get("category", "General")
     error_type = config.get("error_type", "status_code")
     error_code = config.get("error_code", 404)
     error_text = config.get("error_text", "")
     redirect_guard = config.get("redirect_contains")
+    handle_low = username.strip().lower()
 
     async with semaphore:
         try:
             status, final_url, body = await fetch_with_retry(
                 session, target_url, timeout=timeout, proxy=proxy
             )
+            final_low = final_url.lower()
 
-            if redirect_guard and redirect_guard in final_url:
+            if (redirect_guard and redirect_guard in final_url) or any(m in final_low for m in LOGIN_WALL_MARKERS):
                 return {
                     "username": username,
                     "platform": platform,
                     "category": category,
                     "url": target_url,
                     "final_url": final_url,
-                    "status": "NOT_FOUND (Login Redirect)",
+                    "status": "UNVERIFIED",
+                    "confidence": "LOW",
+                    "reason": "Login or challenge redirect",
                     "http_status": status,
                     "metadata": {},
                 }
 
-            found = False
-            if status == 200 and status != error_code:
-                if error_type == "status_code":
-                    found = True
-                elif error_type == "text":
-                    found = error_text not in body if error_text else True
+            if status in (401, 403, 429):
+                return {
+                    "username": username,
+                    "platform": platform,
+                    "category": category,
+                    "url": target_url,
+                    "final_url": final_url,
+                    "status": "UNVERIFIED",
+                    "confidence": "LOW",
+                    "reason": f"HTTP {status} rate-limit or auth gate",
+                    "http_status": status,
+                    "metadata": {},
+                }
 
-            metadata = extract_metadata(body) if (found and extract_meta) else {}
+            body_low = body.lower()
+            soft_404 = (
+                status != 200
+                or status == error_code
+                or (error_type == "text" and error_text and error_text.lower() in body_low)
+                or any(phrase in body_low for phrase in SOFT_404_PHRASES)
+            )
+            if soft_404:
+                return {
+                    "username": username,
+                    "platform": platform,
+                    "category": category,
+                    "url": target_url,
+                    "final_url": final_url,
+                    "status": "NOT_FOUND",
+                    "confidence": "LOW",
+                    "reason": f"HTTP {status} or soft-404 signature",
+                    "http_status": status,
+                    "metadata": {},
+                }
+
+            metadata = extract_metadata(body) if extract_meta else {}
+            og_title_low = metadata.get("og:title", "").lower()
+            canonical_low = metadata.get("canonical_url", "").lower()
+            page_title_low = metadata.get("page_title", "").lower()
+
+            signature_match = (
+                handle_low in og_title_low
+                or handle_low in canonical_low
+            )
+            url_or_title_match = (
+                handle_low in final_low
+                or handle_low in page_title_low
+            )
+
+            if signature_match:
+                confidence = "HIGH"
+                res_status = "FOUND"
+            elif url_or_title_match:
+                confidence = "MEDIUM"
+                res_status = "FOUND"
+            else:
+                return {
+                    "username": username,
+                    "platform": platform,
+                    "category": category,
+                    "url": target_url,
+                    "final_url": final_url,
+                    "status": "NOT_FOUND",
+                    "confidence": "LOW",
+                    "reason": "Username absent from og:title, canonical URL, and final URL",
+                    "http_status": status,
+                    "metadata": {},
+                }
+
+            if extract_meta and metadata.get("avatar_url"):
+                ahash = await compute_avatar_ahash(session, metadata["avatar_url"], timeout, proxy)
+                if ahash:
+                    metadata["avatar_ahash"] = ahash
 
             return {
                 "username": username,
@@ -402,7 +533,8 @@ async def check_username_site(
                 "category": category,
                 "url": target_url,
                 "final_url": final_url,
-                "status": "FOUND" if found else "NOT_FOUND",
+                "status": res_status,
+                "confidence": confidence,
                 "http_status": status,
                 "metadata": metadata,
             }
@@ -414,6 +546,7 @@ async def check_username_site(
                 "url": target_url,
                 "final_url": target_url,
                 "status": f"ERROR ({type(exc).__name__})",
+                "confidence": "LOW",
                 "http_status": None,
                 "metadata": {},
             }
@@ -912,20 +1045,40 @@ def compute_correlations(report: dict) -> list[dict]:
             "detail": f"GitHub and Dev.to list the exact same website: {gh.get('blog')}",
         })
 
-    found_urls = [
-        item["final_url"].lower()
-        for item in report.get("username_recon", [])
-        if item.get("status") == "FOUND"
-    ]
-    for item in report.get("username_recon", []):
-        if item.get("status") != "FOUND":
-            continue
-        pub_links = item.get("metadata", {}).get("public_links", "")
+    found_items = [item for item in report.get("username_recon", []) if item.get("status") == "FOUND"]
+    found_urls = [item["final_url"].lower() for item in found_items]
+
+    for item in found_items:
+        pub_links = item.get("metadata", {}).get("public_links", "") + " " + item.get("metadata", {}).get("ld_sameAs", "")
         for url in found_urls:
             if url != item["final_url"].lower() and url in pub_links.lower():
                 correlations.append({
                     "confidence": "HIGH",
-                    "detail": f"{item['platform']} links directly to {url} via rel='me'.",
+                    "detail": f"{item['platform']} links directly to {url}.",
+                })
+
+    for i in range(len(found_items)):
+        b1 = (found_items[i].get("metadata", {}).get("bio") or "").strip().lower()
+        if len(b1) < 18:
+            continue
+        for j in range(i + 1, len(found_items)):
+            b2 = (found_items[j].get("metadata", {}).get("bio") or "").strip().lower()
+            if len(b2) >= 18 and (b1 == b2 or b1[:32] in b2 or b2[:32] in b1):
+                correlations.append({
+                    "confidence": "HIGH",
+                    "detail": f"Matching bio text on {found_items[i]['platform']} and {found_items[j]['platform']}.",
+                })
+
+    for i in range(len(found_items)):
+        h1 = found_items[i].get("metadata", {}).get("avatar_ahash")
+        if not h1:
+            continue
+        for j in range(i + 1, len(found_items)):
+            h2 = found_items[j].get("metadata", {}).get("avatar_ahash")
+            if h2 and hamming_distance_hex(h1, h2) <= 4:
+                correlations.append({
+                    "confidence": "HIGH",
+                    "detail": f"Identical/matching avatar perceptual hash between {found_items[i]['platform']} and {found_items[j]['platform']}.",
                 })
 
     if gh.get("twitter_username"):
@@ -1026,7 +1179,7 @@ def render_console_report(report: dict) -> None:
         table.add_column("URL")
         for item in user_results:
             status = item["status"]
-            style = "green" if status == "FOUND" else ("red" if status.startswith("ERROR") else "dim")
+            style = "green" if status == "FOUND" else ("yellow" if status == "UNVERIFIED" else ("red" if status.startswith("ERROR") else "dim"))
             meta = item.get("metadata") or {}
             stats_parts = []
             if meta.get("public_followers"):
