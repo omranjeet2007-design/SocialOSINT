@@ -2,6 +2,7 @@ package com.socialosint.tool
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
@@ -9,6 +10,8 @@ import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
 import com.google.i18n.phonenumbers.NumberParseException
 import com.google.i18n.phonenumbers.PhoneNumberUtil
 import com.google.mlkit.vision.common.InputImage
@@ -128,7 +131,9 @@ data class ApiKeysConfig(
     val githubToken: String = "",
     val googleApiKey: String = "",
     val googleCx: String = "",
-    val hibpApiKey: String = ""
+    val hibpApiKey: String = "",
+    val igAccessToken: String = "",
+    val igBusinessId: String = ""
 )
 
 data class GoogleDorkResult(
@@ -305,6 +310,32 @@ object OsintEngine {
         val title = doc.title().trim()
         if (title.isNotEmpty() && !meta.containsKey("og:title")) meta["title"] = title.take(120)
 
+        doc.select("script[type=application/ld+json]").forEach { script ->
+            val raw = script.data().trim()
+            if (raw.isNotEmpty()) {
+                try {
+                    val obj = if (raw.startsWith("[")) JSONArray(raw).optJSONObject(0) else JSONObject(raw)
+                    if (obj != null) {
+                        obj.optString("name").takeIf { it.isNotEmpty() && !meta.containsKey("ld_name") }?.let {
+                            meta["ld_name"] = it.take(160)
+                        }
+                        obj.optString("description").takeIf { it.isNotEmpty() && !meta.containsKey("ld_description") }?.let {
+                            meta["ld_description"] = it.take(240)
+                        }
+                        obj.optJSONArray("sameAs")?.let { arr ->
+                            val same = (0 until arr.length().coerceAtMost(5)).mapNotNull { i ->
+                                arr.optString(i).takeIf { s -> s.isNotEmpty() }
+                            }
+                            if (same.isNotEmpty() && !meta.containsKey("ld_sameAs")) {
+                                meta["ld_sameAs"] = same.joinToString(", ")
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         val relMe = doc.select("a[rel~=\\bme\\b][href^=http]")
             .mapNotNull { it.attr("href").trim().takeIf { h -> h.isNotEmpty() } }
             .distinct().take(4)
@@ -318,14 +349,17 @@ object OsintEngine {
         return meta
     }
 
-    suspend fun fetchPublicEnrichments(username: String, githubToken: String = ""): List<PublicEnrichmentItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchPublicEnrichments(
+        username: String,
+        keys: ApiKeysConfig = ApiKeysConfig()
+    ): List<PublicEnrichmentItem> = withContext(Dispatchers.IO) {
         val clean = username.trim()
         val encoded = URLEncoder.encode(clean, "UTF-8")
         val items = mutableListOf<PublicEnrichmentItem>()
 
         // 1. GitHub (with optional Personal Access Token for higher rate limits)
-        val ghHeaders = if (githubToken.isNotBlank()) {
-            mapOf("Authorization" to "Bearer ${githubToken.trim()}")
+        val ghHeaders = if (keys.githubToken.isNotBlank()) {
+            mapOf("Authorization" to "Bearer ${keys.githubToken.trim()}")
         } else {
             emptyMap()
         }
@@ -390,6 +424,40 @@ object OsintEngine {
                 if (v.isNotEmpty() && v != "null") fields[k] = v.take(180)
             }
             if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("Dev.to", fields))
+        }
+
+        // 6. YouTube Data API v3 (uses Google API Key)
+        if (keys.googleApiKey.isNotBlank()) {
+            val ytUrl = "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics" +
+                "&forHandle=@$encoded&key=${URLEncoder.encode(keys.googleApiKey.trim(), "UTF-8")}"
+            fetchJson(ytUrl)?.optJSONArray("items")?.optJSONObject(0)?.let { ch ->
+                val fields = linkedMapOf<String, String>()
+                ch.optJSONObject("snippet")?.let { s ->
+                    s.optString("title").takeIf { it.isNotEmpty() }?.let { fields["title"] = it }
+                    s.optString("customUrl").takeIf { it.isNotEmpty() }?.let { fields["handle"] = it }
+                }
+                ch.optJSONObject("statistics")?.let { st ->
+                    st.optString("subscriberCount").takeIf { it.isNotEmpty() }?.let { fields["subscribers"] = it }
+                    st.optString("videoCount").takeIf { it.isNotEmpty() }?.let { fields["videos"] = it }
+                    st.optString("viewCount").takeIf { it.isNotEmpty() }?.let { fields["views"] = it }
+                }
+                if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("YouTube API", fields))
+            }
+        }
+
+        // 7. Official Instagram Graph API (Business Discovery for public Business/Creator accounts)
+        if (keys.igAccessToken.isNotBlank() && keys.igBusinessId.isNotBlank()) {
+            val bdFields = "business_discovery.username($clean){username,name,biography,followers_count,follows_count,media_count,website}"
+            val igUrl = "https://graph.facebook.com/v19.0/${URLEncoder.encode(keys.igBusinessId.trim(), "UTF-8")}" +
+                "?fields=${URLEncoder.encode(bdFields, "UTF-8")}&access_token=${URLEncoder.encode(keys.igAccessToken.trim(), "UTF-8")}"
+            fetchJson(igUrl)?.optJSONObject("business_discovery")?.let { bd ->
+                val fields = linkedMapOf<String, String>()
+                listOf("username", "name", "biography", "followers_count", "follows_count", "media_count", "website").forEach { k ->
+                    val v = bd.optString(k)
+                    if (v.isNotEmpty() && v != "null") fields[k] = v.take(200)
+                }
+                if (fields.isNotEmpty()) items.add(PublicEnrichmentItem("Instagram Business Discovery", fields))
+            }
         }
 
         items
@@ -995,24 +1063,45 @@ object OsintEngine {
         prefs.edit().putString("dossiers", updated.toString()).apply()
     }
 
-    private const val API_KEYS_PREFS = "osint_api_keys"
+    private const val API_KEYS_PREFS = "osint_api_keys_encrypted"
+
+    private fun getSecurePrefs(context: Context): SharedPreferences {
+        return try {
+            val masterKey = MasterKey.Builder(context)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            EncryptedSharedPreferences.create(
+                context,
+                API_KEYS_PREFS,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        } catch (_: Exception) {
+            context.getSharedPreferences("osint_api_keys", Context.MODE_PRIVATE)
+        }
+    }
 
     fun saveApiKeys(context: Context, config: ApiKeysConfig) {
-        context.getSharedPreferences(API_KEYS_PREFS, Context.MODE_PRIVATE).edit()
+        getSecurePrefs(context).edit()
             .putString("githubToken", config.githubToken.trim())
             .putString("googleApiKey", config.googleApiKey.trim())
             .putString("googleCx", config.googleCx.trim())
             .putString("hibpApiKey", config.hibpApiKey.trim())
+            .putString("igAccessToken", config.igAccessToken.trim())
+            .putString("igBusinessId", config.igBusinessId.trim())
             .apply()
     }
 
     fun loadApiKeys(context: Context): ApiKeysConfig {
-        val prefs = context.getSharedPreferences(API_KEYS_PREFS, Context.MODE_PRIVATE)
+        val prefs = getSecurePrefs(context)
         return ApiKeysConfig(
             githubToken = prefs.getString("githubToken", "") ?: "",
             googleApiKey = prefs.getString("googleApiKey", "") ?: "",
             googleCx = prefs.getString("googleCx", "") ?: "",
-            hibpApiKey = prefs.getString("hibpApiKey", "") ?: ""
+            hibpApiKey = prefs.getString("hibpApiKey", "") ?: "",
+            igAccessToken = prefs.getString("igAccessToken", "") ?: "",
+            igBusinessId = prefs.getString("igBusinessId", "") ?: ""
         )
     }
 

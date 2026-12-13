@@ -232,30 +232,34 @@ fun OsintScreen() {
         var gKey by remember(showApiKeys) { mutableStateOf(apiKeys.googleApiKey) }
         var gCx by remember(showApiKeys) { mutableStateOf(apiKeys.googleCx) }
         var hibp by remember(showApiKeys) { mutableStateOf(apiKeys.hibpApiKey) }
+        var igTok by remember(showApiKeys) { mutableStateOf(apiKeys.igAccessToken) }
+        var igBiz by remember(showApiKeys) { mutableStateOf(apiKeys.igBusinessId) }
         AlertDialog(
             onDismissRequest = { showApiKeys = false },
             containerColor = CardBg,
-            title = { Text("API Keys (Official Services)", color = AccentBlue) },
+            title = { Text("API Keys (Encrypted Storage)", color = AccentBlue) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        "Stored locally on your device for higher GitHub rate limits, Google Dorks, and HIBP breach checks.",
+                        "Stored via EncryptedSharedPreferences on your device for official APIs (GitHub, YouTube, Google Dorks, HIBP, and Meta Business Discovery).",
                         color = MutedText,
                         fontSize = 11.sp
                     )
                     OsintField(ghTok, { ghTok = it }, "GitHub Personal Token", "ghp_...")
-                    OsintField(gKey, { gKey = it }, "Google API Key", "AIza...")
+                    OsintField(gKey, { gKey = it }, "Google API Key (Dorks & YouTube)", "AIza...")
                     OsintField(gCx, { gCx = it }, "Google Search CX", "Search Engine ID")
                     OsintField(hibp, { hibp = it }, "HIBP API Key", "Have I Been Pwned v3")
+                    OsintField(igTok, { igTok = it }, "Meta / IG Graph Token", "Optional (Business Discovery)")
+                    OsintField(igBiz, { igBiz = it }, "IG Business Account ID", "Numeric ID for Discovery")
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val updated = ApiKeysConfig(ghTok, gKey, gCx, hibp)
+                        val updated = ApiKeysConfig(ghTok, gKey, gCx, hibp, igTok, igBiz)
                         OsintEngine.saveApiKeys(context, updated)
                         apiKeys = updated
                         showApiKeys = false
@@ -569,7 +573,7 @@ fun OsintScreen() {
                                             OsintEngine.runUsernameRecon(handles, selectedCategory)
                                         } else emptyList()
 
-                                        val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u, apiKeys.githubToken) else emptyList()
+                                        val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u, apiKeys) else emptyList()
                                         val corrs = OsintEngine.computeCorrelations(matches, enrichments)
                                         val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
                                         val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e, apiKeys.hibpApiKey) else null

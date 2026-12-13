@@ -23,6 +23,9 @@ console = Console()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 GOOGLE_CX = os.getenv("GOOGLE_CX", "")
 HIBP_API_KEY = os.getenv("HIBP_API_KEY", "")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "")
+IG_BUSINESS_ID = os.getenv("IG_BUSINESS_ID", "")
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -260,6 +263,25 @@ def extract_metadata(raw_html: str) -> dict:
     if soup.title and soup.title.string:
         meta["page_title"] = soup.title.string.strip()[:160]
 
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw_json = (script.string or "").strip()
+        if not raw_json:
+            continue
+        try:
+            ld = json.loads(raw_json)
+            if isinstance(ld, list) and ld:
+                ld = ld[0]
+            if isinstance(ld, dict):
+                if ld.get("name") and "ld_name" not in meta:
+                    meta["ld_name"] = str(ld["name"])[:160]
+                if ld.get("description") and "ld_description" not in meta:
+                    meta["ld_description"] = str(ld["description"])[:240]
+                same_as = ld.get("sameAs")
+                if isinstance(same_as, list) and same_as:
+                    meta["ld_sameAs"] = ", ".join(str(x) for x in same_as[:5])
+        except Exception:
+            pass
+
     desc_text = meta.get("og:description") or meta.get("description") or ""
     ig_match = IG_STATS_RE.search(desc_text)
     if ig_match:
@@ -439,10 +461,13 @@ async def fetch_public_enrichments(
 
     async with aiohttp.ClientSession() as session:
         # 1. GitHub
+        gh_headers = {**headers, "Accept": "application/vnd.github+json"}
+        if GITHUB_TOKEN:
+            gh_headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
         try:
             async with session.get(
                 f"https://api.github.com/users/{encoded}",
-                headers={**headers, "Accept": "application/vnd.github+json"},
+                headers=gh_headers,
                 timeout=client_timeout,
                 proxy=proxy,
             ) as resp:
@@ -550,6 +575,53 @@ async def fetch_public_enrichments(
                         }
         except Exception:
             pass
+
+        # 6. YouTube Data API v3 (uses GOOGLE_API_KEY if configured)
+        if GOOGLE_API_KEY:
+            try:
+                yt_url = (
+                    "https://www.googleapis.com/youtube/v3/channels"
+                    f"?part=snippet,statistics&forHandle=@{encoded}&key={quote_plus(GOOGLE_API_KEY)}"
+                )
+                async with session.get(yt_url, headers=headers, timeout=client_timeout, proxy=proxy) as resp:
+                    if resp.status == 200:
+                        items = (await resp.json()).get("items") or []
+                        if items:
+                            snip = items[0].get("snippet", {})
+                            stats = items[0].get("statistics", {})
+                            enrichments["youtube"] = {
+                                "title": snip.get("title"),
+                                "customUrl": snip.get("customUrl"),
+                                "subscribers": stats.get("subscriberCount"),
+                                "videos": stats.get("videoCount"),
+                                "views": stats.get("viewCount"),
+                            }
+            except Exception:
+                pass
+
+        # 7. Official Instagram Graph API (Business Discovery for public Business/Creator accounts)
+        if IG_ACCESS_TOKEN and IG_BUSINESS_ID:
+            try:
+                fields = f"business_discovery.username({username.strip()}){{username,name,biography,followers_count,follows_count,media_count,website}}"
+                ig_url = (
+                    f"https://graph.facebook.com/v19.0/{quote_plus(IG_BUSINESS_ID)}"
+                    f"?fields={quote_plus(fields)}&access_token={quote_plus(IG_ACCESS_TOKEN)}"
+                )
+                async with session.get(ig_url, headers=headers, timeout=client_timeout, proxy=proxy) as resp:
+                    if resp.status == 200:
+                        bd = (await resp.json()).get("business_discovery") or {}
+                        if bd.get("username"):
+                            enrichments["instagram_business_discovery"] = {
+                                "username": bd.get("username"),
+                                "name": bd.get("name"),
+                                "biography": bd.get("biography"),
+                                "followers_count": bd.get("followers_count"),
+                                "follows_count": bd.get("follows_count"),
+                                "media_count": bd.get("media_count"),
+                                "website": bd.get("website"),
+                            }
+            except Exception:
+                pass
 
     return enrichments
 
