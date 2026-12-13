@@ -1,6 +1,6 @@
 # SocialOsintTool
 
-A **public-data-only** OSINT reconnaissance project with both a **Python CLI** and a **native Android (Kotlin + Jetpack Compose) app**.
+A **public data only** OSINT reconnaissance project with both a **Python CLI** and a **native Android (Kotlin + Jetpack Compose) app**.
 
 ---
 
