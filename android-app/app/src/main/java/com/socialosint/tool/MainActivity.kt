@@ -22,13 +22,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -145,7 +149,10 @@ fun OsintScreen() {
     var foundOnly by remember { mutableStateOf(false) }
     var isRunning by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<OsintReport?>(null) }
-    var showHistory by remember { mutableStateOf(false) }
+    var showVault by remember { mutableStateOf(false) }
+    var vaultItems by remember { mutableStateOf<List<SavedTargetDossier>>(emptyList()) }
+    var selectedDossier by remember { mutableStateOf<SavedTargetDossier?>(null) }
+    var previewMatch by remember { mutableStateOf<UsernameMatch?>(null) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var updateProgress by remember { mutableStateOf<Int?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
@@ -160,7 +167,9 @@ fun OsintScreen() {
             isRunning = true
             scope.launch {
                 val analysis = OsintEngine.analyzeUploadedImage(context, uri)
-                report = (report ?: OsintReport(targetLabel = analysis.fileName)).copy(imageAnalysis = analysis)
+                val updated = (report ?: OsintReport(targetLabel = analysis.fileName)).copy(imageAnalysis = analysis)
+                report = updated
+                OsintEngine.saveDossier(context, updated)
                 isRunning = false
             }
         }
@@ -215,28 +224,150 @@ fun OsintScreen() {
         )
     }
 
-    if (showHistory) {
-        val history = remember(showHistory) { loadHistoryEntries(context) }
+    if (previewMatch != null) {
+        val m = previewMatch!!
         AlertDialog(
-            onDismissRequest = { showHistory = false },
+            onDismissRequest = { previewMatch = null },
             containerColor = CardBg,
-            title = { Text("Recent Scan History", color = AccentBlue) },
+            title = { Text("${m.platform} (${m.handle})", color = AccentBlue) },
             text = {
-                if (history.isEmpty()) {
-                    Text("No saved scans yet.", color = MutedText)
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Status: ${m.status}", color = if (m.isFound) FoundGreen else MutedText, fontWeight = FontWeight.Bold)
+                    Text("Public URL: ${m.finalUrl}", color = AccentBlue, fontSize = 12.sp)
+                    Text(
+                        "Fetched without your personal app login (unauthenticated public view).",
+                        color = MutedText,
+                        fontSize = 11.sp
+                    )
+                    if (m.metadata.isEmpty()) {
+                        Text("No additional public metadata returned (profile may be private or login-gated).", color = MutedText, fontSize = 12.sp)
+                    } else {
+                        m.metadata.forEach { (k, v) ->
+                            KeyValueRow(k, v)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(m.finalUrl)))
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                ) {
+                    Text("Open External", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { previewMatch = null }) {
+                    Text("Close", color = MutedText)
+                }
+            }
+        )
+    }
+
+    if (selectedDossier != null) {
+        val d = selectedDossier!!
+        AlertDialog(
+            onDismissRequest = { selectedDossier = null },
+            containerColor = CardBg,
+            title = { Text(d.label, color = AccentBlue) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text("${d.savedAt} • ${d.summary}", color = FoundGreen, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Text(d.jsonReport, color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val pdfUri = OsintEngine.exportTextToPdfUri(context, d.label, d.jsonReport)
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/pdf"
+                            putExtra(Intent.EXTRA_STREAM, pdfUri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(intent, "Save / Share PDF"))
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                ) {
+                    Text("Save PDF", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedDossier = null }) {
+                    Text("Close", color = MutedText)
+                }
+            }
+        )
+    }
+
+    if (showVault) {
+        AlertDialog(
+            onDismissRequest = { showVault = false },
+            containerColor = CardBg,
+            title = { Text("Saved Target Vault (${vaultItems.size})", color = AccentBlue) },
+            text = {
+                if (vaultItems.isEmpty()) {
+                    Text("No saved OSINT targets yet. Scans are saved automatically.", color = MutedText)
                 } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        history.forEach { (label, summary) ->
-                            Column {
-                                Text(label, fontWeight = FontWeight.Bold, color = Color(0xFFE2E8F0))
-                                Text(summary, color = MutedText, fontSize = 12.sp)
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        vaultItems.forEach { item ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedDossier = item
+                                        showVault = false
+                                    },
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.label, fontWeight = FontWeight.Bold, color = Color(0xFFE2E8F0), fontSize = 13.sp)
+                                    Text("${item.savedAt} • ${item.summary}", color = MutedText, fontSize = 11.sp)
+                                }
+                                IconButton(onClick = {
+                                    val pdfUri = OsintEngine.exportTextToPdfUri(context, item.label, item.jsonReport)
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/pdf"
+                                        putExtra(Intent.EXTRA_STREAM, pdfUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Save / Share PDF"))
+                                }) {
+                                    Icon(Icons.Default.PictureAsPdf, contentDescription = "Export PDF", tint = AccentBlue)
+                                }
+                                IconButton(onClick = {
+                                    OsintEngine.deleteDossier(context, item.id)
+                                    vaultItems = OsintEngine.loadDossiers(context)
+                                }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = ErrorRed)
+                                }
                             }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showHistory = false }) {
+                if (vaultItems.isNotEmpty()) {
+                    TextButton(onClick = {
+                        OsintEngine.clearDossiers(context)
+                        vaultItems = emptyList()
+                    }) {
+                        Text("Clear All", color = ErrorRed)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showVault = false }) {
                     Text("Close", color = AccentBlue)
                 }
             }
@@ -265,10 +396,25 @@ fun OsintScreen() {
                     }) {
                         Icon(Icons.Default.SystemUpdate, contentDescription = "Check Updates", tint = AccentBlue)
                     }
-                    IconButton(onClick = { showHistory = true }) {
-                        Icon(Icons.Default.History, contentDescription = "History", tint = AccentBlue)
+                    IconButton(onClick = {
+                        vaultItems = OsintEngine.loadDossiers(context)
+                        showVault = true
+                    }) {
+                        Icon(Icons.Default.FolderSpecial, contentDescription = "Saved Vault", tint = AccentBlue)
                     }
                     if (report != null) {
+                        IconButton(onClick = {
+                            val r = report!!
+                            val pdfUri = OsintEngine.exportTextToPdfUri(context, r.targetLabel, OsintEngine.toJsonReport(r))
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/pdf"
+                                putExtra(Intent.EXTRA_STREAM, pdfUri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(Intent.createChooser(intent, "Save / Share PDF"))
+                        }) {
+                            Icon(Icons.Default.PictureAsPdf, contentDescription = "Save PDF", tint = AccentBlue)
+                        }
                         IconButton(onClick = {
                             val html = OsintEngine.toHtmlSummary(report!!)
                             val intent = Intent(Intent.ACTION_SEND).apply {
@@ -390,11 +536,7 @@ fun OsintScreen() {
                                             phoneMetadata = phoneRes
                                         )
                                         report = newReport
-                                        saveHistoryEntry(
-                                            context,
-                                            label,
-                                            "${matches.count { it.isFound }} profiles found, ${enrichments.size} API enrichments"
-                                        )
+                                        OsintEngine.saveDossier(context, newReport)
                                         isRunning = false
                                     }
                                 },
@@ -557,7 +699,7 @@ fun OsintScreen() {
                         colors = CardDefaults.cardColors(containerColor = CardBg),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth().clickable {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.finalUrl)))
+                            previewMatch = item
                         }
                     ) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

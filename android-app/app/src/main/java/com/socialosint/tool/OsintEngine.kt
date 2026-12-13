@@ -2,6 +2,9 @@ package com.socialosint.tool
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
 import androidx.core.content.FileProvider
@@ -110,6 +113,14 @@ data class ImageAnalysisResult(
     val detectedIps: List<String> = emptyList(),
     val ipLocations: List<IpGeoResult> = emptyList(),
     val error: String? = null
+)
+
+data class SavedTargetDossier(
+    val id: String,
+    val label: String,
+    val savedAt: String,
+    val summary: String,
+    val jsonReport: String
 )
 
 data class AppUpdateInfo(
@@ -855,5 +866,137 @@ object OsintEngine {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    private const val VAULT_PREFS = "osint_target_vault"
+
+    fun saveDossier(context: Context, report: OsintReport) {
+        val prefs = context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
+        val arr = try {
+            JSONArray(prefs.getString("dossiers", "[]") ?: "[]")
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val id = System.currentTimeMillis().toString()
+        val ts = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(java.util.Date())
+        val summary = buildString {
+            append("${report.usernameMatches.count { it.isFound }} profiles")
+            if (report.enrichments.isNotEmpty()) append(", ${report.enrichments.size} APIs")
+            if (report.domainRecon != null) append(", domain")
+            if (report.emailRecon != null) append(", email")
+            if (report.ipRecon != null) append(", IP")
+            if (report.phoneMetadata != null) append(", phone")
+            if (report.imageAnalysis != null) append(", photo AI")
+        }
+        val entry = JSONObject().apply {
+            put("id", id)
+            put("label", report.targetLabel.ifBlank { "OSINT Scan" })
+            put("savedAt", ts)
+            put("summary", summary)
+            put("jsonReport", toJsonReport(report))
+        }
+        val updated = JSONArray()
+        updated.put(entry)
+        for (i in 0 until arr.length().coerceAtMost(29)) {
+            updated.put(arr.getJSONObject(i))
+        }
+        prefs.edit().putString("dossiers", updated.toString()).apply()
+    }
+
+    fun loadDossiers(context: Context): List<SavedTargetDossier> {
+        val prefs = context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
+        return try {
+            val arr = JSONArray(prefs.getString("dossiers", "[]") ?: "[]")
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                SavedTargetDossier(
+                    id = obj.optString("id"),
+                    label = obj.optString("label"),
+                    savedAt = obj.optString("savedAt"),
+                    summary = obj.optString("summary"),
+                    jsonReport = obj.optString("jsonReport")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun deleteDossier(context: Context, id: String) {
+        val prefs = context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
+        val arr = try {
+            JSONArray(prefs.getString("dossiers", "[]") ?: "[]")
+        } catch (_: Exception) {
+            return
+        }
+        val updated = JSONArray()
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            if (obj.optString("id") != id) updated.put(obj)
+        }
+        prefs.edit().putString("dossiers", updated.toString()).apply()
+    }
+
+    fun clearDossiers(context: Context) {
+        context.getSharedPreferences(VAULT_PREFS, Context.MODE_PRIVATE)
+            .edit().putString("dossiers", "[]").apply()
+    }
+
+    fun exportTextToPdfUri(context: Context, title: String, contentText: String): Uri {
+        val exportsDir = java.io.File(context.cacheDir, "exports").apply { mkdirs() }
+        val safeName = title.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(32).ifEmpty { "osint_report" }
+        val pdfFile = java.io.File(exportsDir, "${safeName}_${System.currentTimeMillis()}.pdf")
+
+        val doc = PdfDocument()
+        val pageWidth = 595
+        val pageHeight = 842
+        val margin = 40f
+        val maxLineWidth = pageWidth - (margin * 2)
+
+        val titlePaint = Paint().apply {
+            color = Color.rgb(3, 105, 161)
+            textSize = 16f
+            isFakeBoldText = true
+            isAntiAlias = true
+        }
+        val bodyPaint = Paint().apply {
+            color = Color.rgb(15, 23, 42)
+            textSize = 10f
+            isAntiAlias = true
+        }
+
+        var pageNum = 1
+        var page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+        var canvas = page.canvas
+        var y = margin + 16f
+
+        canvas.drawText("Social OSINT Report: $title", margin, y, titlePaint)
+        y += 24f
+
+        val rawLines = contentText.lines()
+        for (raw in rawLines) {
+            var remaining = raw
+            do {
+                val count = bodyPaint.breakText(remaining, true, maxLineWidth, null)
+                val chunk = if (count > 0) remaining.substring(0, count) else ""
+                remaining = if (count > 0) remaining.substring(count) else ""
+
+                if (y > pageHeight - margin) {
+                    doc.finishPage(page)
+                    pageNum++
+                    page = doc.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
+                    canvas = page.canvas
+                    y = margin + 12f
+                }
+                canvas.drawText(chunk, margin, y, bodyPaint)
+                y += 14f
+            } while (remaining.isNotEmpty())
+        }
+
+        doc.finishPage(page)
+        pdfFile.outputStream().use { out -> doc.writeTo(out) }
+        doc.close()
+
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", pdfFile)
     }
 }
