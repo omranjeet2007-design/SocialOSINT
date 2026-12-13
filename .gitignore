@@ -1,0 +1,18 @@
+# OSINT generated reports (keep local)
+reports/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Android / Gradle
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
