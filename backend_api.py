@@ -33,6 +33,8 @@ def api_recon():
             "generated_at_utc": datetime.now(dt_timezone.utc).isoformat(),
             "username_recon": [],
             "public_enrichments": {},
+            "profile_dossiers": [],
+            "network_signals": {},
             "correlations": [],
             "domain_recon": None,
             "email_recon": None,
@@ -47,6 +49,8 @@ def api_recon():
                 usernames=handles, sites=sites, concurrency=8, timeout=12, extract_meta=True
             )
             report["public_enrichments"] = await osint_tool.fetch_public_enrichments(username, 12)
+            report["profile_dossiers"] = osint_tool.build_profile_dossiers(report)
+            report["network_signals"] = osint_tool.extract_network_signals(report)
             report["correlations"] = osint_tool.compute_correlations(report)
             report["google_dorks"].extend(await osint_tool.run_google_dorks(username, is_phone=False, timeout=12))
         if domain:

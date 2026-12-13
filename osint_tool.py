@@ -6,8 +6,9 @@ import json
 import os
 import random
 import re
+from collections import Counter
 from datetime import datetime, timezone as dt_timezone
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -26,6 +27,10 @@ HIBP_API_KEY = os.getenv("HIBP_API_KEY", "")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 IG_ACCESS_TOKEN = os.getenv("IG_ACCESS_TOKEN", "")
 IG_BUSINESS_ID = os.getenv("IG_BUSINESS_ID", "")
+APIFY_API_TOKEN = os.getenv("APIFY_API_TOKEN", "")
+SCRAPERAPI_KEY = os.getenv("SCRAPERAPI_KEY", "")
+REDDIT_CLIENT_ID = os.getenv("REDDIT_CLIENT_ID", "")
+REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "")
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -54,6 +59,20 @@ BUILTIN_SITES = {
         "error_type": "text",
         "error_text": "Sorry, nobody on Reddit goes by that name.",
         "redirect_contains": "/login",
+    },
+    "X (Twitter)": {
+        "url": "https://x.com/{}",
+        "category": "Social",
+        "error_type": "text",
+        "error_text": "This account doesn't exist",
+        "redirect_contains": "/i/flow/login",
+    },
+    "LinkedIn": {
+        "url": "https://www.linkedin.com/in/{}",
+        "category": "Social",
+        "error_type": "status_code",
+        "error_code": 404,
+        "redirect_contains": "/authwall",
     },
     "Bluesky": {
         "url": "https://bsky.app/profile/{}.bsky.social",
@@ -205,6 +224,8 @@ BUILTIN_SITES = {
 }
 
 EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+MENTION_RE = re.compile(r"(?<![a-zA-Z0-9._-])@([a-zA-Z0-9._-]{2,32})")
+URL_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.IGNORECASE)
 IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
 IG_STATS_RE = re.compile(
     r"([\d.,]+[KMBkmb]?)\s+Followers?,\s*([\d.,]+[KMBkmb]?)\s+Following,\s*([\d.,]+[KMBkmb]?)\s+Posts?",
@@ -215,15 +236,40 @@ SOFT_404_PHRASES = (
     "is not available",
     "doesn't exist",
     "does not exist",
+    "doesn’t exist",
+    "not found",
     "page not found",
     "user not found",
+    "profile not found",
     "profile could not be found",
+    "nobody on reddit",
     "nobody on reddit goes by that name",
     "no such user",
     "this account doesn't exist",
+    "this account doesn’t exist",
+    "account suspended",
     "sorry, this page isn't available",
+    "couldn't find this account",
 )
-LOGIN_WALL_MARKERS = ("/accounts/login", "/login", "/users/sign_in", "/challenge")
+LOGIN_WALL_MARKERS = (
+    "/accounts/login",
+    "/login",
+    "/users/sign_in",
+    "/challenge",
+    "/checkpoint",
+    "/authwall",
+    "/uas/login",
+    "/i/flow/login",
+    "servicelogin",
+)
+LOGIN_WALL_TITLES = (
+    "log in",
+    "sign in",
+    "join linkedin",
+    "login • instagram",
+    "sign up for twitter",
+    "log in to x",
+)
 
 
 def load_sites(sites_path: str | None, category: str | None = None) -> dict:
@@ -260,34 +306,100 @@ def generate_username_variants(username: str) -> list[str]:
     return variants
 
 
-def extract_metadata(raw_html: str) -> dict:
-    """Extract structured OpenGraph, JSON-LD, canonical URL, and public profile metadata."""
-    soup = BeautifulSoup(raw_html, "html.parser")
-    meta = {}
+def _handle_matches_exact(handle: str, candidate: str) -> bool:
+    """Return True if candidate contains the exact handle as a bounded token/segment (not a partial prefix)."""
+    h = handle.strip().lower()
+    c = (candidate or "").strip().lower()
+    if not h or not c:
+        return False
+    pattern = rf"(?:^|[^a-z0-9._-]){re.escape(h)}(?:$|[^a-z0-9._-])"
+    return bool(re.search(pattern, c))
 
-    for prop in ("og:title", "og:description", "og:site_name", "og:image"):
+
+def _contains_soft_404(text: str, extra_error_text: str = "") -> bool:
+    low = (text or "").lower()
+    if extra_error_text and extra_error_text.lower() in low:
+        return True
+    return any(phrase in low for phrase in SOFT_404_PHRASES)
+
+
+def _extract_snapchat_next_data(soup: BeautifulSoup) -> dict:
+    """Extract public profile, subscriber count, and story highlights from Snapchat __NEXT_DATA__."""
+    script = soup.find("script", id="__NEXT_DATA__")
+    if not script or not script.string:
+        return {}
+    try:
+        data = json.loads(script.string)
+        props = (data.get("props") or {}).get("pageProps") or {}
+        user_profile = props.get("userProfile") or {}
+        pub = user_profile.get("publicProfileInfo") or user_profile.get("userInfo") or {}
+        if not isinstance(pub, dict) or not pub:
+            return {}
+        out: dict = {}
+        if pub.get("username"):
+            out["json_username"] = str(pub["username"])[:80]
+        if pub.get("title"):
+            out["display_name"] = str(pub["title"])[:120]
+        if pub.get("bio"):
+            out["bio"] = str(pub["bio"])[:280]
+        if pub.get("subscriberCount"):
+            out["public_followers"] = str(pub["subscriberCount"])
+        if pub.get("badge") is not None:
+            out["is_verified"] = bool(pub.get("badge"))
+        if pub.get("websiteUrl"):
+            out["external_website"] = str(pub["websiteUrl"])[:240]
+        avatar = pub.get("squareHeroImageUrl") or pub.get("snapcodeImageUrl") or pub.get("bitmoji3d", {}).get("avatarId")
+        if isinstance(avatar, str) and avatar.startswith("http"):
+            out["avatar_url"] = avatar
+        highlights = []
+        for key in ("curatedHighlights", "spotlightHighlights"):
+            arr = props.get(key) or []
+            if isinstance(arr, list):
+                for item in arr[:6]:
+                    if isinstance(item, dict):
+                        title = item.get("storyTitle", {}).get("value") if isinstance(item.get("storyTitle"), dict) else item.get("title")
+                        thumb = item.get("thumbnailUrl", {}).get("value") if isinstance(item.get("thumbnailUrl"), dict) else item.get("thumbnailUrl")
+                        highlights.append({
+                            "title": title or key.replace("Highlights", " Highlight"),
+                            "media_url": thumb or "",
+                            "kind": "Story Highlight",
+                        })
+        if highlights:
+            out["highlights"] = highlights
+        return out
+    except Exception:
+        return {}
+
+
+def extract_metadata(raw_html: str, platform: str = "") -> dict:
+    """Extract structured OpenGraph, Twitter Card, JSON-LD, canonical URL, and platform JSON metadata."""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    meta: dict = {}
+
+    for prop in ("og:title", "og:url", "og:description", "og:site_name", "og:image", "twitter:title", "twitter:description", "twitter:image"):
         tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
         if tag and tag.get("content"):
-            meta[prop] = tag["content"].strip()[:300]
+            meta[prop] = tag["content"].strip()[:320]
 
-    if "og:image" in meta:
-        meta["avatar_url"] = meta["og:image"]
+    if meta.get("og:image") or meta.get("twitter:image"):
+        meta["avatar_url"] = meta.get("og:image") or meta.get("twitter:image")
 
     canonical_tag = soup.find("link", attrs={"rel": lambda v: v and "canonical" in v})
     if canonical_tag and canonical_tag.get("href"):
-        meta["canonical_url"] = canonical_tag["href"].strip()[:300]
+        meta["canonical_url"] = canonical_tag["href"].strip()[:320]
 
     desc_tag = soup.find("meta", attrs={"name": "description"})
     if desc_tag and desc_tag.get("content") and "og:description" not in meta:
-        meta["description"] = desc_tag["content"].strip()[:300]
+        meta["description"] = desc_tag["content"].strip()[:320]
 
     if soup.title and soup.title.string:
         meta["page_title"] = soup.title.string.strip()[:160]
 
-    if meta.get("og:title"):
-        meta["display_name"] = meta["og:title"].split("(")[0].strip()[:120]
-    if meta.get("og:description") or meta.get("description"):
-        meta["bio"] = (meta.get("og:description") or meta.get("description"))[:240]
+    if meta.get("og:title") or meta.get("twitter:title"):
+        raw_title = meta.get("og:title") or meta.get("twitter:title") or ""
+        meta["display_name"] = raw_title.split("(")[0].split("|")[0].strip()[:120]
+    if meta.get("og:description") or meta.get("description") or meta.get("twitter:description"):
+        meta["bio"] = (meta.get("og:description") or meta.get("description") or meta.get("twitter:description"))[:280]
 
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw_json = (script.string or "").strip()
@@ -298,15 +410,28 @@ def extract_metadata(raw_html: str) -> dict:
             if isinstance(ld, list) and ld:
                 ld = ld[0]
             if isinstance(ld, dict):
-                if ld.get("name") and "ld_name" not in meta:
-                    meta["ld_name"] = str(ld["name"])[:160]
-                if ld.get("description") and "ld_description" not in meta:
-                    meta["ld_description"] = str(ld["description"])[:240]
-                same_as = ld.get("sameAs")
+                entity = ld.get("mainEntity") if isinstance(ld.get("mainEntity"), dict) else ld
+                if entity.get("name") and "ld_name" not in meta:
+                    meta["ld_name"] = str(entity["name"])[:160]
+                if entity.get("alternateName") and "ld_alternateName" not in meta:
+                    meta["ld_alternateName"] = str(entity["alternateName"])[:120]
+                if entity.get("identifier") and "ld_identifier" not in meta:
+                    meta["ld_identifier"] = str(entity["identifier"])[:120]
+                if entity.get("url") and "ld_url" not in meta:
+                    meta["ld_url"] = str(entity["url"])[:240]
+                if entity.get("description") and "ld_description" not in meta:
+                    meta["ld_description"] = str(entity["description"])[:240]
+                same_as = entity.get("sameAs")
                 if isinstance(same_as, list) and same_as:
-                    meta["ld_sameAs"] = ", ".join(str(x) for x in same_as[:5])
+                    meta["ld_sameAs"] = ", ".join(str(x) for x in same_as[:6])
         except Exception:
             pass
+
+    if platform.lower() == "snapchat" or "__NEXT_DATA__" in raw_html:
+        snap_data = _extract_snapchat_next_data(soup)
+        for k, v in snap_data.items():
+            if v not in (None, "", []):
+                meta[k] = v
 
     desc_text = meta.get("og:description") or meta.get("description") or ""
     ig_match = IG_STATS_RE.search(desc_text)
@@ -321,7 +446,7 @@ def extract_metadata(raw_html: str) -> dict:
         if href.startswith(("http://", "https://")) and href not in rel_me_links:
             rel_me_links.append(href)
     if rel_me_links:
-        meta["public_links"] = ", ".join(rel_me_links[:5])
+        meta["public_links"] = ", ".join(rel_me_links[:6])
 
     public_emails = []
     for link in soup.find_all("a", href=lambda h: h and h.startswith("mailto:")):
@@ -340,10 +465,16 @@ async def fetch_with_retry(
     timeout: int,
     proxy: str | None = None,
     retries: int = 2,
+    use_scraperapi: bool = False,
 ):
-    """Fetch a URL with randomized user-agent, jitter, optional proxy, and Retry-After backoff."""
+    """Fetch a public URL with randomized user-agent, jitter, optional proxy/ScraperAPI, and Retry-After backoff."""
     last_exc = None
-    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    client_timeout = aiohttp.ClientTimeout(total=max(timeout, 25) if use_scraperapi else timeout)
+    target = (
+        f"https://api.scraperapi.com/?api_key={quote_plus(SCRAPERAPI_KEY)}&url={quote_plus(url)}"
+        if (use_scraperapi and SCRAPERAPI_KEY)
+        else url
+    )
 
     for attempt in range(retries + 1):
         headers = {
@@ -352,16 +483,16 @@ async def fetch_with_retry(
             "Accept-Language": "en-US,en;q=0.9",
         }
         try:
-            await asyncio.sleep(random.uniform(0.15, 0.5))
+            await asyncio.sleep(random.uniform(0.15, 0.45))
             async with session.get(
-                url,
+                target,
                 headers=headers,
                 timeout=client_timeout,
                 proxy=proxy,
                 allow_redirects=True,
             ) as resp:
                 status = resp.status
-                final_url = str(resp.url)
+                final_url = url if (use_scraperapi and SCRAPERAPI_KEY) else str(resp.url)
                 if status in (429, 503) and attempt < retries:
                     retry_after = resp.headers.get("Retry-After", "")
                     delay = min(int(retry_after), 10) if retry_after.isdigit() else 1.5 * (attempt + 1)
@@ -423,14 +554,13 @@ async def check_username_site(
     extract_meta: bool,
     proxy: str | None,
 ) -> dict:
-    """Validate public profile existence using signature checks, soft-404 filtering, and login-wall detection."""
+    """Validate public profile existence using strict per-platform signature checks, soft-404 filtering, and login-wall detection."""
     target_url = config["url"].format(quote_plus(username))
     category = config.get("category", "General")
     error_type = config.get("error_type", "status_code")
     error_code = config.get("error_code", 404)
     error_text = config.get("error_text", "")
     redirect_guard = config.get("redirect_contains")
-    handle_low = username.strip().lower()
 
     async with semaphore:
         try:
@@ -438,6 +568,16 @@ async def check_username_site(
                 session, target_url, timeout=timeout, proxy=proxy
             )
             final_low = final_url.lower()
+
+            if SCRAPERAPI_KEY and (
+                status in (401, 403, 429, 999)
+                or (redirect_guard and redirect_guard in final_url)
+                or any(m in final_low for m in LOGIN_WALL_MARKERS)
+            ):
+                status, final_url, body = await fetch_with_retry(
+                    session, target_url, timeout=timeout, proxy=proxy, use_scraperapi=True
+                )
+                final_low = final_url.lower()
 
             if (redirect_guard and redirect_guard in final_url) or any(m in final_low for m in LOGIN_WALL_MARKERS):
                 return {
@@ -453,7 +593,7 @@ async def check_username_site(
                     "metadata": {},
                 }
 
-            if status in (401, 403, 429):
+            if status in (401, 403, 429, 999):
                 return {
                     "username": username,
                     "platform": platform,
@@ -467,12 +607,29 @@ async def check_username_site(
                     "metadata": {},
                 }
 
-            body_low = body.lower()
+            metadata = extract_metadata(body, platform=platform)
+            page_title_low = metadata.get("page_title", "").lower()
+            og_title_low = metadata.get("og:title", "").lower()
+            if any(t in page_title_low for t in LOGIN_WALL_TITLES) or any(t in og_title_low for t in LOGIN_WALL_TITLES):
+                return {
+                    "username": username,
+                    "platform": platform,
+                    "category": category,
+                    "url": target_url,
+                    "final_url": final_url,
+                    "status": "UNVERIFIED",
+                    "confidence": "LOW",
+                    "reason": "Login-wall title detected",
+                    "http_status": status,
+                    "metadata": {},
+                }
+
             soft_404 = (
                 status != 200
                 or status == error_code
-                or (error_type == "text" and error_text and error_text.lower() in body_low)
-                or any(phrase in body_low for phrase in SOFT_404_PHRASES)
+                or _contains_soft_404(body, error_text if error_type == "text" else "")
+                or _contains_soft_404(metadata.get("og:title", ""))
+                or _contains_soft_404(metadata.get("page_title", ""))
             )
             if soft_404:
                 return {
@@ -488,24 +645,28 @@ async def check_username_site(
                     "metadata": {},
                 }
 
-            metadata = extract_metadata(body) if extract_meta else {}
-            og_title_low = metadata.get("og:title", "").lower()
-            canonical_low = metadata.get("canonical_url", "").lower()
-            page_title_low = metadata.get("page_title", "").lower()
+            strict_candidates = [
+                metadata.get("og:title", ""),
+                metadata.get("og:url", ""),
+                metadata.get("canonical_url", ""),
+                metadata.get("json_username", ""),
+                metadata.get("ld_identifier", ""),
+                metadata.get("ld_alternateName", ""),
+                metadata.get("ld_url", ""),
+            ]
+            secondary_candidates = [
+                metadata.get("twitter:title", ""),
+                metadata.get("page_title", ""),
+                metadata.get("ld_name", ""),
+            ]
 
-            signature_match = (
-                handle_low in og_title_low
-                or handle_low in canonical_low
-            )
-            url_or_title_match = (
-                handle_low in final_low
-                or handle_low in page_title_low
-            )
+            signature_match = any(_handle_matches_exact(username, c) for c in strict_candidates)
+            secondary_match = any(_handle_matches_exact(username, c) for c in secondary_candidates)
 
             if signature_match:
                 confidence = "HIGH"
                 res_status = "FOUND"
-            elif url_or_title_match:
+            elif secondary_match:
                 confidence = "MEDIUM"
                 res_status = "FOUND"
             else:
@@ -517,12 +678,14 @@ async def check_username_site(
                     "final_url": final_url,
                     "status": "NOT_FOUND",
                     "confidence": "LOW",
-                    "reason": "Username absent from og:title, canonical URL, and final URL",
+                    "reason": "Exact target handle absent from og:title, og:url, canonical URL, and profile JSON",
                     "http_status": status,
                     "metadata": {},
                 }
 
-            if extract_meta and metadata.get("avatar_url"):
+            if not extract_meta:
+                metadata = {}
+            elif metadata.get("avatar_url"):
                 ahash = await compute_avatar_ahash(session, metadata["avatar_url"], timeout, proxy)
                 if ahash:
                     metadata["avatar_ahash"] = ahash
@@ -581,19 +744,77 @@ async def run_username_recon(
         return await asyncio.gather(*tasks)
 
 
+async def _get_reddit_oauth_headers(
+    session: aiohttp.ClientSession,
+    timeout: int,
+    proxy: str | None = None,
+) -> dict:
+    """Optionally obtain an application-only Reddit OAuth bearer token when REDDIT_CLIENT_ID/SECRET are set."""
+    base_headers = {"User-Agent": "SocialOsintTool-PublicRecon/2.1"}
+    if not REDDIT_CLIENT_ID or not REDDIT_CLIENT_SECRET:
+        return base_headers
+    try:
+        auth = aiohttp.BasicAuth(REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET)
+        async with session.post(
+            "https://www.reddit.com/api/v1/access_token",
+            data={"grant_type": "client_credentials"},
+            auth=auth,
+            headers=base_headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+            proxy=proxy,
+        ) as resp:
+            if resp.status == 200:
+                token = (await resp.json()).get("access_token")
+                if token:
+                    return {**base_headers, "Authorization": f"Bearer {token}"}
+    except Exception:
+        pass
+    return base_headers
+
+
+async def _run_apify_actor_sync(
+    session: aiohttp.ClientSession,
+    actor_id: str,
+    input_payload: dict,
+    timeout: int,
+    proxy: str | None = None,
+) -> list[dict]:
+    """Run an Apify public-data actor synchronously and return dataset items when APIFY_API_TOKEN is set."""
+    if not APIFY_API_TOKEN:
+        return []
+    url = (
+        f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items"
+        f"?token={quote_plus(APIFY_API_TOKEN)}"
+    )
+    try:
+        async with session.post(
+            url,
+            json=input_payload,
+            timeout=aiohttp.ClientTimeout(total=max(timeout, 35)),
+            proxy=proxy,
+        ) as resp:
+            if resp.status in (200, 201):
+                data = await resp.json()
+                return data if isinstance(data, list) else []
+    except Exception:
+        pass
+    return []
+
+
 async def fetch_public_enrichments(
     username: str,
     timeout: int,
     proxy: str | None = None,
 ) -> dict:
-    """Query unauthenticated public JSON APIs (GitHub, Keybase, Reddit, Bluesky, Dev.to)."""
+    """Query official public JSON/REST APIs (GitHub, Keybase, Reddit, Bluesky, Dev.to, IG Graph, YouTube, optional Apify)."""
     client_timeout = aiohttp.ClientTimeout(total=timeout)
-    encoded = quote_plus(username.strip())
-    headers = {"User-Agent": "SocialOsintTool-PublicRecon/2.0"}
+    clean_user = username.strip()
+    encoded = quote_plus(clean_user)
+    headers = {"User-Agent": "SocialOsintTool-PublicRecon/2.1"}
     enrichments: dict = {}
 
     async with aiohttp.ClientSession() as session:
-        # 1. GitHub
+        # 1. GitHub REST API (profile + recent/starred repos)
         gh_headers = {**headers, "Accept": "application/vnd.github+json"}
         if GITHUB_TOKEN:
             gh_headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
@@ -606,15 +827,37 @@ async def fetch_public_enrichments(
             ) as resp:
                 if resp.status == 200:
                     d = await resp.json()
-                    enrichments["github"] = {
+                    gh_data = {
                         k: d.get(k)
                         for k in (
                             "login", "name", "bio", "company", "location",
-                            "blog", "twitter_username", "email",
-                            "public_repos", "followers", "created_at", "html_url",
+                            "blog", "twitter_username", "email", "avatar_url",
+                            "public_repos", "followers", "following", "created_at", "html_url",
                         )
                         if d.get(k) not in (None, "")
                     }
+                    async with session.get(
+                        f"https://api.github.com/users/{encoded}/repos?sort=updated&per_page=8",
+                        headers=gh_headers,
+                        timeout=client_timeout,
+                        proxy=proxy,
+                    ) as r_resp:
+                        if r_resp.status == 200:
+                            repos = await r_resp.json()
+                            gh_data["recent_posts"] = [
+                                {
+                                    "title": r.get("name", ""),
+                                    "caption": (r.get("description") or "").strip(),
+                                    "timestamp": (r.get("updated_at") or "")[:10],
+                                    "likes": r.get("stargazers_count", 0),
+                                    "comments": r.get("open_issues_count", 0),
+                                    "shares": r.get("forks_count", 0),
+                                    "url": r.get("html_url", ""),
+                                    "language": r.get("language") or "",
+                                }
+                                for r in repos[:6]
+                            ]
+                    enrichments["github"] = gh_data
         except Exception:
             pass
 
@@ -645,11 +888,13 @@ async def fetch_public_enrichments(
         except Exception:
             pass
 
-        # 3. Reddit public about.json
+        # 3. Reddit public JSON / OAuth (about.json + submitted.json)
         try:
+            rd_headers = await _get_reddit_oauth_headers(session, timeout, proxy)
+            rd_base = "https://oauth.reddit.com" if "Authorization" in rd_headers else "https://www.reddit.com"
             async with session.get(
-                f"https://www.reddit.com/user/{encoded}/about.json",
-                headers=headers,
+                f"{rd_base}/user/{encoded}/about.json",
+                headers=rd_headers,
                 timeout=client_timeout,
                 proxy=proxy,
             ) as resp:
@@ -657,17 +902,51 @@ async def fetch_public_enrichments(
                     d = (await resp.json()).get("data", {})
                     if d.get("name"):
                         created = d.get("created_utc")
-                        enrichments["reddit"] = {
+                        sub = d.get("subreddit") or {}
+                        rd_data: dict = {
                             "name": d.get("name"),
+                            "title": sub.get("title") or d.get("name"),
                             "total_karma": d.get("total_karma"),
+                            "link_karma": d.get("link_karma"),
+                            "comment_karma": d.get("comment_karma"),
+                            "followers": sub.get("subscribers"),
+                            "verified": bool(d.get("verified")),
+                            "avatar_url": (d.get("snoovatar_img") or d.get("icon_img") or "").split("?")[0] or None,
                             "created_utc": datetime.fromtimestamp(created, dt_timezone.utc).strftime("%Y-%m-%d") if created else None,
-                            "public_description": (d.get("subreddit") or {}).get("public_description") or None,
+                            "public_description": sub.get("public_description") or None,
                         }
+                        async with session.get(
+                            f"{rd_base}/user/{encoded}/submitted.json?limit=8",
+                            headers=rd_headers,
+                            timeout=client_timeout,
+                            proxy=proxy,
+                        ) as p_resp:
+                            if p_resp.status == 200:
+                                children = ((await p_resp.json()).get("data") or {}).get("children") or []
+                                posts = []
+                                for ch in children[:6]:
+                                    pd = ch.get("data") or {}
+                                    thumb = pd.get("thumbnail") or ""
+                                    if not thumb.startswith("http"):
+                                        thumb = ""
+                                    ts = pd.get("created_utc")
+                                    posts.append({
+                                        "title": pd.get("title", ""),
+                                        "caption": (pd.get("selftext") or f"r/{pd.get('subreddit', '')}")[:240],
+                                        "timestamp": datetime.fromtimestamp(ts, dt_timezone.utc).strftime("%Y-%m-%d") if ts else "",
+                                        "likes": pd.get("score", 0),
+                                        "comments": pd.get("num_comments", 0),
+                                        "media_url": thumb,
+                                        "url": f"https://www.reddit.com{pd.get('permalink', '')}",
+                                        "is_pinned": bool(pd.get("stickied")),
+                                    })
+                                rd_data["recent_posts"] = posts
+                        enrichments["reddit"] = rd_data
         except Exception:
             pass
 
-        # 4. Bluesky public actor API
-        actor = username.strip() if "." in username else f"{username.strip()}.bsky.social"
+        # 4. Bluesky public actor API + feed
+        actor = clean_user if "." in clean_user else f"{clean_user}.bsky.social"
         try:
             async with session.get(
                 f"https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={quote_plus(actor)}",
@@ -677,17 +956,44 @@ async def fetch_public_enrichments(
             ) as resp:
                 if resp.status == 200:
                     d = await resp.json()
-                    enrichments["bluesky"] = {
+                    bsky_data: dict = {
                         "handle": d.get("handle"),
                         "displayName": d.get("displayName"),
                         "description": d.get("description"),
+                        "avatar_url": d.get("avatar"),
                         "followersCount": d.get("followersCount"),
+                        "followsCount": d.get("followsCount"),
                         "postsCount": d.get("postsCount"),
                     }
+                    async with session.get(
+                        f"https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor={quote_plus(actor)}&limit=6",
+                        headers=headers,
+                        timeout=client_timeout,
+                        proxy=proxy,
+                    ) as f_resp:
+                        if f_resp.status == 200:
+                            feed = (await f_resp.json()).get("feed") or []
+                            posts = []
+                            for item in feed[:6]:
+                                post = item.get("post") or {}
+                                rec = post.get("record") or {}
+                                embed_imgs = (post.get("embed") or {}).get("images") or []
+                                thumb = embed_imgs[0].get("thumb", "") if embed_imgs else ""
+                                posts.append({
+                                    "title": "",
+                                    "caption": (rec.get("text") or "")[:280],
+                                    "timestamp": (rec.get("createdAt") or "")[:10],
+                                    "likes": post.get("likeCount", 0),
+                                    "comments": post.get("replyCount", 0),
+                                    "shares": post.get("repostCount", 0),
+                                    "media_url": thumb,
+                                })
+                            bsky_data["recent_posts"] = posts
+                    enrichments["bluesky"] = bsky_data
         except Exception:
             pass
 
-        # 5. Dev.to public user API
+        # 5. Dev.to public user API + articles
         try:
             async with session.get(
                 f"https://dev.to/api/users/by_username?url={encoded}",
@@ -698,14 +1004,36 @@ async def fetch_public_enrichments(
                 if resp.status == 200:
                     d = await resp.json()
                     if d.get("username"):
-                        enrichments["devto"] = {
+                        dev_data: dict = {
                             "username": d.get("username"),
                             "name": d.get("name"),
                             "summary": d.get("summary"),
                             "location": d.get("location"),
                             "website_url": d.get("website_url"),
+                            "avatar_url": d.get("profile_image"),
                             "joined_at": d.get("joined_at"),
                         }
+                        async with session.get(
+                            f"https://dev.to/api/articles?username={encoded}&per_page=6",
+                            headers=headers,
+                            timeout=client_timeout,
+                            proxy=proxy,
+                        ) as a_resp:
+                            if a_resp.status == 200:
+                                arts = await a_resp.json()
+                                dev_data["recent_posts"] = [
+                                    {
+                                        "title": a.get("title", ""),
+                                        "caption": (a.get("description") or "")[:200],
+                                        "timestamp": (a.get("published_at") or "")[:10],
+                                        "likes": a.get("positive_reactions_count", 0),
+                                        "comments": a.get("comments_count", 0),
+                                        "media_url": a.get("cover_image") or "",
+                                        "url": a.get("url") or "",
+                                    }
+                                    for a in arts[:6]
+                                ]
+                        enrichments["devto"] = dev_data
         except Exception:
             pass
 
@@ -725,6 +1053,8 @@ async def fetch_public_enrichments(
                             enrichments["youtube"] = {
                                 "title": snip.get("title"),
                                 "customUrl": snip.get("customUrl"),
+                                "description": snip.get("description"),
+                                "avatar_url": ((snip.get("thumbnails") or {}).get("high") or {}).get("url"),
                                 "subscribers": stats.get("subscriberCount"),
                                 "videos": stats.get("videoCount"),
                                 "views": stats.get("viewCount"),
@@ -735,7 +1065,11 @@ async def fetch_public_enrichments(
         # 7. Official Instagram Graph API (Business Discovery for public Business/Creator accounts)
         if IG_ACCESS_TOKEN and IG_BUSINESS_ID:
             try:
-                fields = f"business_discovery.username({username.strip()}){{username,name,biography,followers_count,follows_count,media_count,website}}"
+                fields = (
+                    f"business_discovery.username({clean_user})"
+                    "{username,name,biography,profile_picture_url,followers_count,follows_count,media_count,website,"
+                    "media.limit(6){caption,media_type,media_url,thumbnail_url,timestamp,like_count,comments_count,permalink}}"
+                )
                 ig_url = (
                     f"https://graph.facebook.com/v19.0/{quote_plus(IG_BUSINESS_ID)}"
                     f"?fields={quote_plus(fields)}&access_token={quote_plus(IG_ACCESS_TOKEN)}"
@@ -744,17 +1078,88 @@ async def fetch_public_enrichments(
                     if resp.status == 200:
                         bd = (await resp.json()).get("business_discovery") or {}
                         if bd.get("username"):
+                            media_items = (bd.get("media") or {}).get("data") or []
                             enrichments["instagram_business_discovery"] = {
                                 "username": bd.get("username"),
                                 "name": bd.get("name"),
                                 "biography": bd.get("biography"),
+                                "avatar_url": bd.get("profile_picture_url"),
                                 "followers_count": bd.get("followers_count"),
                                 "follows_count": bd.get("follows_count"),
                                 "media_count": bd.get("media_count"),
                                 "website": bd.get("website"),
+                                "recent_posts": [
+                                    {
+                                        "title": m.get("media_type", "POST"),
+                                        "caption": (m.get("caption") or "")[:240],
+                                        "timestamp": (m.get("timestamp") or "")[:10],
+                                        "likes": m.get("like_count", 0),
+                                        "comments": m.get("comments_count", 0),
+                                        "media_url": m.get("thumbnail_url") or m.get("media_url") or "",
+                                        "url": m.get("permalink") or "",
+                                    }
+                                    for m in media_items[:6]
+                                ],
                             }
             except Exception:
                 pass
+
+        # 8. Optional Apify public-data connectors (when APIFY_API_TOKEN is configured)
+        if APIFY_API_TOKEN:
+            if "instagram_business_discovery" not in enrichments:
+                ig_items = await _run_apify_actor_sync(
+                    session,
+                    "apify~instagram-profile-scraper",
+                    {"usernames": [clean_user]},
+                    timeout,
+                    proxy,
+                )
+                if ig_items:
+                    ig = ig_items[0]
+                    enrichments["instagram_apify"] = {
+                        "username": ig.get("username"),
+                        "fullName": ig.get("fullName"),
+                        "biography": ig.get("biography"),
+                        "verified": bool(ig.get("verified")),
+                        "avatar_url": ig.get("profilePicUrlHD") or ig.get("profilePicUrl"),
+                        "followersCount": ig.get("followersCount"),
+                        "followsCount": ig.get("followsCount"),
+                        "postsCount": ig.get("postsCount"),
+                        "externalUrl": ig.get("externalUrl"),
+                        "recent_posts": [
+                            {
+                                "title": p.get("type", "Post"),
+                                "caption": (p.get("caption") or "")[:240],
+                                "timestamp": str(p.get("timestamp") or "")[:10],
+                                "likes": p.get("likesCount", 0),
+                                "comments": p.get("commentsCount", 0),
+                                "media_url": p.get("displayUrl") or "",
+                                "url": p.get("url") or "",
+                            }
+                            for p in (ig.get("latestPosts") or [])[:6]
+                        ],
+                    }
+
+            x_items = await _run_apify_actor_sync(
+                session,
+                "apidojo~twitter-user-scraper",
+                {"twitterHandles": [clean_user], "maxItems": 6},
+                timeout,
+                proxy,
+            )
+            if x_items:
+                xu = x_items[0]
+                enrichments["x_apify"] = {
+                    "username": xu.get("userName") or clean_user,
+                    "name": xu.get("name"),
+                    "description": xu.get("description"),
+                    "verified": bool(xu.get("isBlueVerified") or xu.get("isVerified")),
+                    "avatar_url": xu.get("profilePicture"),
+                    "followers": xu.get("followers"),
+                    "following": xu.get("following"),
+                    "statusesCount": xu.get("statusesCount"),
+                    "url": xu.get("url"),
+                }
 
     return enrichments
 
@@ -1090,6 +1495,179 @@ def compute_correlations(report: dict) -> list[dict]:
     return correlations
 
 
+def extract_network_signals(report: dict) -> dict:
+    """Extract top-mentioned handles, emails, and external domains across bios, links, and posts."""
+    mention_counts: Counter = Counter()
+    emails: set[str] = set()
+    domains: set[str] = set()
+    corpus: list[str] = []
+
+    for item in report.get("username_recon", []):
+        if item.get("status") != "FOUND":
+            continue
+        meta = item.get("metadata") or {}
+        for key in ("bio", "ld_description", "public_links", "ld_sameAs", "public_mailto", "external_website"):
+            val = meta.get(key)
+            if isinstance(val, str) and val:
+                corpus.append(val)
+
+    for src_data in (report.get("public_enrichments") or {}).values():
+        if not isinstance(src_data, dict):
+            continue
+        for key in ("bio", "summary", "description", "public_description", "biography", "blog", "website", "website_url", "externalUrl", "email"):
+            val = src_data.get(key)
+            if isinstance(val, str) and val:
+                corpus.append(val)
+        if src_data.get("twitter_username"):
+            mention_counts[src_data["twitter_username"].lstrip("@").lower()] += 1
+        for post in src_data.get("recent_posts") or []:
+            if isinstance(post, dict):
+                corpus.append(f"{post.get('title', '')} {post.get('caption', '')} {post.get('url', '')}")
+
+    text_blob = "\n".join(corpus)
+    for m in MENTION_RE.findall(text_blob):
+        mention_counts[m.lower()] += 1
+    for em in EMAIL_RE.findall(text_blob):
+        emails.add(em.lower())
+    for raw_url in URL_RE.findall(text_blob):
+        try:
+            host = urlparse(raw_url).netloc.lower().removeprefix("www.")
+            if host and "." in host:
+                domains.add(host)
+        except Exception:
+            pass
+
+    return {
+        "top_mentioned_handles": [{"handle": f"@{h}", "count": c} for h, c in mention_counts.most_common(10)],
+        "extracted_emails": sorted(emails)[:15],
+        "extracted_domains": sorted(domains)[:15],
+    }
+
+
+def build_profile_dossiers(report: dict) -> list[dict]:
+    """Assemble structured per-platform Profile Dossiers (overview, posts, highlights) from recon + API data."""
+    enrich = report.get("public_enrichments") or {}
+    dossiers: list[dict] = []
+    seen_platforms: set[str] = set()
+
+    def _collect_links(*vals) -> list[str]:
+        out: list[str] = []
+        for v in vals:
+            if not v:
+                continue
+            for part in str(v).split(","):
+                s = part.strip()
+                if s.startswith(("http://", "https://")) and s not in out:
+                    out.append(s)
+        return out
+
+    for item in report.get("username_recon", []):
+        if item.get("status") not in ("FOUND", "UNVERIFIED"):
+            continue
+        platform = item["platform"]
+        seen_platforms.add(platform.lower())
+        meta = item.get("metadata") or {}
+        posts: list[dict] = []
+        highlights: list[dict] = list(meta.get("highlights") or [])
+        verified = bool(meta.get("is_verified", False))
+        display_name = meta.get("display_name") or meta.get("ld_name") or item["username"]
+        bio = meta.get("bio") or meta.get("ld_description") or ""
+        avatar_url = meta.get("avatar_url") or ""
+        followers = meta.get("public_followers") or ""
+        following = meta.get("public_following") or ""
+        posts_count = meta.get("public_posts") or ""
+        ext_links = _collect_links(meta.get("external_website"), meta.get("public_links"), meta.get("ld_sameAs"))
+
+        p_low = platform.lower()
+        if p_low == "github" and enrich.get("github"):
+            g = enrich["github"]
+            display_name = g.get("name") or g.get("login") or display_name
+            bio = g.get("bio") or bio
+            avatar_url = g.get("avatar_url") or avatar_url
+            followers = str(g.get("followers", followers))
+            following = str(g.get("following", following))
+            posts_count = str(g.get("public_repos", posts_count))
+            ext_links = _collect_links(g.get("blog"), *ext_links)
+            posts = g.get("recent_posts") or []
+        elif p_low == "reddit" and enrich.get("reddit"):
+            r = enrich["reddit"]
+            display_name = r.get("title") or r.get("name") or display_name
+            bio = r.get("public_description") or bio
+            avatar_url = r.get("avatar_url") or avatar_url
+            verified = bool(r.get("verified", verified))
+            followers = str(r.get("followers", followers or ""))
+            posts_count = str(r.get("total_karma", posts_count))
+            posts = r.get("recent_posts") or []
+        elif p_low == "instagram":
+            ig = enrich.get("instagram_business_discovery") or enrich.get("instagram_apify") or {}
+            if ig:
+                display_name = ig.get("name") or ig.get("fullName") or display_name
+                bio = ig.get("biography") or bio
+                avatar_url = ig.get("avatar_url") or avatar_url
+                verified = bool(ig.get("verified", verified))
+                followers = str(ig.get("followers_count") or ig.get("followersCount") or followers)
+                following = str(ig.get("follows_count") or ig.get("followsCount") or following)
+                posts_count = str(ig.get("media_count") or ig.get("postsCount") or posts_count)
+                ext_links = _collect_links(ig.get("website") or ig.get("externalUrl"), *ext_links)
+                posts = ig.get("recent_posts") or []
+        elif p_low == "x (twitter)" and enrich.get("x_apify"):
+            x = enrich["x_apify"]
+            display_name = x.get("name") or display_name
+            bio = x.get("description") or bio
+            avatar_url = x.get("avatar_url") or avatar_url
+            verified = bool(x.get("verified", verified))
+            followers = str(x.get("followers", followers))
+            following = str(x.get("following", following))
+            posts_count = str(x.get("statusesCount", posts_count))
+        elif p_low == "bluesky" and enrich.get("bluesky"):
+            b = enrich["bluesky"]
+            display_name = b.get("displayName") or display_name
+            bio = b.get("description") or bio
+            avatar_url = b.get("avatar_url") or avatar_url
+            followers = str(b.get("followersCount", followers))
+            following = str(b.get("followsCount", following))
+            posts_count = str(b.get("postsCount", posts_count))
+            posts = b.get("recent_posts") or []
+        elif p_low == "dev.to" and enrich.get("devto"):
+            dv = enrich["devto"]
+            display_name = dv.get("name") or display_name
+            bio = dv.get("summary") or bio
+            avatar_url = dv.get("avatar_url") or avatar_url
+            ext_links = _collect_links(dv.get("website_url"), *ext_links)
+            posts = dv.get("recent_posts") or []
+
+        for p in posts:
+            if p.get("is_pinned"):
+                highlights.append({
+                    "title": p.get("title") or p.get("caption", "")[:60],
+                    "media_url": p.get("media_url", ""),
+                    "kind": "Pinned Post",
+                })
+
+        dossiers.append({
+            "platform": platform,
+            "handle": item["username"],
+            "status": item["status"],
+            "confidence": item["confidence"],
+            "profile_url": item["final_url"],
+            "overview": {
+                "display_name": display_name,
+                "is_verified": verified,
+                "bio": bio,
+                "avatar_url": avatar_url,
+                "avatar_ahash": meta.get("avatar_ahash"),
+                "external_links": ext_links,
+                "followers": followers,
+                "following": following,
+                "posts_or_karma": posts_count,
+            },
+            "posts": posts,
+            "highlights": highlights,
+        })
+
+    return dossiers
+
+
 async def run_google_dorks(target: str, is_phone: bool, timeout: int, proxy: str | None = None) -> list:
     """Query Google Custom Search API for publicly indexed mentions of the target."""
     if not GOOGLE_API_KEY or not GOOGLE_CX:
@@ -1216,6 +1794,19 @@ def render_console_report(report: dict) -> None:
         for c in corrs:
             c_table.add_row(c["confidence"], c["detail"])
         console.print(c_table)
+
+    signals = report.get("network_signals") or {}
+    if any(signals.get(k) for k in ("top_mentioned_handles", "extracted_emails", "extracted_domains")):
+        sig_table = Table(title="Highlights & Network Signals")
+        sig_table.add_column("Signal", style="cyan")
+        sig_table.add_column("Values")
+        if signals.get("top_mentioned_handles"):
+            sig_table.add_row("Top Mentions", ", ".join(f"{m['handle']} ({m['count']})" for m in signals["top_mentioned_handles"]))
+        if signals.get("extracted_emails"):
+            sig_table.add_row("Emails", ", ".join(signals["extracted_emails"]))
+        if signals.get("extracted_domains"):
+            sig_table.add_row("Domains", ", ".join(signals["extracted_domains"]))
+        console.print(sig_table)
 
     dom = report.get("domain_recon")
     if dom:
@@ -1434,6 +2025,8 @@ async def async_main(args: argparse.Namespace) -> None:
         "generated_at_utc": datetime.now(dt_timezone.utc).isoformat(),
         "username_recon": [],
         "public_enrichments": {},
+        "profile_dossiers": [],
+        "network_signals": {},
         "correlations": [],
         "domain_recon": None,
         "email_recon": None,
@@ -1459,6 +2052,8 @@ async def async_main(args: argparse.Namespace) -> None:
             proxy=args.proxy,
         )
         report["public_enrichments"] = await fetch_public_enrichments(args.username, args.timeout, proxy=args.proxy)
+        report["profile_dossiers"] = build_profile_dossiers(report)
+        report["network_signals"] = extract_network_signals(report)
         report["correlations"] = compute_correlations(report)
         if not args.no_dorks:
             report["google_dorks"].extend(await run_google_dorks(args.username, is_phone=False, timeout=args.timeout, proxy=args.proxy))
