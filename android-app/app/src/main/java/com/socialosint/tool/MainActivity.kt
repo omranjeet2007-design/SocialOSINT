@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
@@ -153,6 +154,8 @@ fun OsintScreen() {
     var vaultItems by remember { mutableStateOf<List<SavedTargetDossier>>(emptyList()) }
     var selectedDossier by remember { mutableStateOf<SavedTargetDossier?>(null) }
     var previewMatch by remember { mutableStateOf<UsernameMatch?>(null) }
+    var showApiKeys by remember { mutableStateOf(false) }
+    var apiKeys by remember { mutableStateOf(OsintEngine.loadApiKeys(context)) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var updateProgress by remember { mutableStateOf<Int?>(null) }
     var updateError by remember { mutableStateOf<String?>(null) }
@@ -219,6 +222,52 @@ fun OsintScreen() {
                     TextButton(onClick = { availableUpdate = null }) {
                         Text("Later", color = MutedText)
                     }
+                }
+            }
+        )
+    }
+
+    if (showApiKeys) {
+        var ghTok by remember(showApiKeys) { mutableStateOf(apiKeys.githubToken) }
+        var gKey by remember(showApiKeys) { mutableStateOf(apiKeys.googleApiKey) }
+        var gCx by remember(showApiKeys) { mutableStateOf(apiKeys.googleCx) }
+        var hibp by remember(showApiKeys) { mutableStateOf(apiKeys.hibpApiKey) }
+        AlertDialog(
+            onDismissRequest = { showApiKeys = false },
+            containerColor = CardBg,
+            title = { Text("API Keys (Official Services)", color = AccentBlue) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Stored locally on your device for higher GitHub rate limits, Google Dorks, and HIBP breach checks.",
+                        color = MutedText,
+                        fontSize = 11.sp
+                    )
+                    OsintField(ghTok, { ghTok = it }, "GitHub Personal Token", "ghp_...")
+                    OsintField(gKey, { gKey = it }, "Google API Key", "AIza...")
+                    OsintField(gCx, { gCx = it }, "Google Search CX", "Search Engine ID")
+                    OsintField(hibp, { hibp = it }, "HIBP API Key", "Have I Been Pwned v3")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val updated = ApiKeysConfig(ghTok, gKey, gCx, hibp)
+                        OsintEngine.saveApiKeys(context, updated)
+                        apiKeys = updated
+                        showApiKeys = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                ) {
+                    Text("Save Keys", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showApiKeys = false }) {
+                    Text("Cancel", color = MutedText)
                 }
             }
         )
@@ -396,6 +445,9 @@ fun OsintScreen() {
                     }) {
                         Icon(Icons.Default.SystemUpdate, contentDescription = "Check Updates", tint = AccentBlue)
                     }
+                    IconButton(onClick = { showApiKeys = true }) {
+                        Icon(Icons.Default.Key, contentDescription = "API Keys", tint = AccentBlue)
+                    }
                     IconButton(onClick = {
                         vaultItems = OsintEngine.loadDossiers(context)
                         showVault = true
@@ -517,12 +569,16 @@ fun OsintScreen() {
                                             OsintEngine.runUsernameRecon(handles, selectedCategory)
                                         } else emptyList()
 
-                                        val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u) else emptyList()
+                                        val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u, apiKeys.githubToken) else emptyList()
                                         val corrs = OsintEngine.computeCorrelations(matches, enrichments)
                                         val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
-                                        val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e) else null
+                                        val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e, apiKeys.hibpApiKey) else null
                                         val ipRes = if (ip.isNotEmpty()) OsintEngine.lookupIpLocation(ip) else null
                                         val phoneRes = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
+                                        val dorks = buildList {
+                                            if (u.isNotEmpty()) addAll(OsintEngine.runGoogleDorks(u, false, apiKeys.googleApiKey, apiKeys.googleCx))
+                                            if (p.isNotEmpty()) addAll(OsintEngine.runGoogleDorks(p, true, apiKeys.googleApiKey, apiKeys.googleCx))
+                                        }
 
                                         val label = listOf(u, d, e, ip, p).filter { it.isNotEmpty() }.joinToString(" | ")
                                         val newReport = OsintReport(
@@ -533,7 +589,8 @@ fun OsintScreen() {
                                             domainRecon = domRes,
                                             emailRecon = emailRes,
                                             ipRecon = ipRes,
-                                            phoneMetadata = phoneRes
+                                            phoneMetadata = phoneRes,
+                                            googleDorks = dorks
                                         )
                                         report = newReport
                                         OsintEngine.saveDossier(context, newReport)
@@ -661,6 +718,30 @@ fun OsintScreen() {
                             em.gravatarLocation?.let { KeyValueRow("Location", it) }
                             em.gravatarBio?.let { KeyValueRow("Bio", it) }
                             em.gravatarUrl?.let { KeyValueRow("Gravatar URL", it) }
+                            em.hibpBreaches?.let { breaches ->
+                                KeyValueRow("HIBP Breaches", breaches.joinToString(", ").ifEmpty { "None" })
+                            }
+                        }
+                    }
+                }
+            }
+
+            report?.googleDorks?.takeIf { it.isNotEmpty() }?.let { dorks ->
+                item {
+                    SectionHeader("Google Custom Search Dorks (${dorks.size})")
+                    InfoCard {
+                        dorks.forEach { d ->
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(d.link)))
+                                    }
+                                    .padding(vertical = 4.dp)
+                            ) {
+                                Text("[${d.category}] ${d.title}", color = AccentBlue, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                Text(d.snippet, color = MutedText, fontSize = 11.sp)
+                            }
                         }
                     }
                 }

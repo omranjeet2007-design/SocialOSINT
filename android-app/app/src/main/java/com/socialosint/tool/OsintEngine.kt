@@ -74,6 +74,7 @@ data class EmailReconResult(
     val gravatarBio: String? = null,
     val gravatarLocation: String? = null,
     val gravatarUrl: String? = null,
+    val hibpBreaches: List<String>? = null,
     val error: String? = null
 )
 
@@ -123,6 +124,20 @@ data class SavedTargetDossier(
     val jsonReport: String
 )
 
+data class ApiKeysConfig(
+    val githubToken: String = "",
+    val googleApiKey: String = "",
+    val googleCx: String = "",
+    val hibpApiKey: String = ""
+)
+
+data class GoogleDorkResult(
+    val category: String,
+    val title: String,
+    val link: String,
+    val snippet: String
+)
+
 data class AppUpdateInfo(
     val currentVersion: String,
     val latestVersion: String,
@@ -139,6 +154,7 @@ data class OsintReport(
     val emailRecon: EmailReconResult? = null,
     val ipRecon: IpGeoResult? = null,
     val phoneMetadata: PhoneMetadata? = null,
+    val googleDorks: List<GoogleDorkResult> = emptyList(),
     val imageAnalysis: ImageAnalysisResult? = null
 )
 
@@ -302,13 +318,18 @@ object OsintEngine {
         return meta
     }
 
-    suspend fun fetchPublicEnrichments(username: String): List<PublicEnrichmentItem> = withContext(Dispatchers.IO) {
+    suspend fun fetchPublicEnrichments(username: String, githubToken: String = ""): List<PublicEnrichmentItem> = withContext(Dispatchers.IO) {
         val clean = username.trim()
         val encoded = URLEncoder.encode(clean, "UTF-8")
         val items = mutableListOf<PublicEnrichmentItem>()
 
-        // 1. GitHub
-        fetchJson("https://api.github.com/users/$encoded")?.let { json ->
+        // 1. GitHub (with optional Personal Access Token for higher rate limits)
+        val ghHeaders = if (githubToken.isNotBlank()) {
+            mapOf("Authorization" to "Bearer ${githubToken.trim()}")
+        } else {
+            emptyMap()
+        }
+        fetchJson("https://api.github.com/users/$encoded", ghHeaders)?.let { json ->
             val fields = linkedMapOf<String, String>()
             listOf("login", "name", "bio", "company", "location", "blog", "twitter_username", "email", "public_repos", "followers")
                 .forEach { k ->
@@ -374,12 +395,13 @@ object OsintEngine {
         items
     }
 
-    private fun fetchJson(url: String): JSONObject? {
-        val request = Request.Builder()
+    private fun fetchJson(url: String, extraHeaders: Map<String, String> = emptyMap()): JSONObject? {
+        val builder = Request.Builder()
             .url(url)
             .header("User-Agent", "SocialOsintTool-Android/2.0")
             .header("Accept", "application/json")
-            .build()
+        extraHeaders.forEach { (k, v) -> builder.header(k, v) }
+        val request = builder.build()
         return try {
             client.newCall(request).execute().use { resp ->
                 if (resp.code != 200) return null
@@ -446,7 +468,7 @@ object OsintEngine {
         DomainReconResult(clean, aRecs, mxRecs, rdapSummary, subs.take(20))
     }
 
-    suspend fun runEmailRecon(rawEmail: String): EmailReconResult = withContext(Dispatchers.IO) {
+    suspend fun runEmailRecon(rawEmail: String, hibpApiKey: String = ""): EmailReconResult = withContext(Dispatchers.IO) {
         val clean = rawEmail.trim().lowercase(Locale.US)
         if (!android.util.Patterns.EMAIL_ADDRESS.matcher(clean).matches()) {
             return@withContext EmailReconResult(error = "Invalid email format.")
@@ -471,13 +493,36 @@ object OsintEngine {
             gUrl = entry.optString("profileUrl").takeIf { it.isNotEmpty() && it != "null" }
         }
 
+        var hibpBreaches: List<String>? = null
+        if (hibpApiKey.isNotBlank()) {
+            try {
+                val req = Request.Builder()
+                    .url("https://haveibeenpwned.com/api/v3/breachedaccount/${URLEncoder.encode(clean, "UTF-8")}?truncateResponse=true")
+                    .header("hibp-api-key", hibpApiKey.trim())
+                    .header("user-agent", "SocialOsintTool-Android")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code == 200) {
+                        val arr = JSONArray(resp.body?.string().orEmpty())
+                        hibpBreaches = (0 until arr.length()).mapNotNull { i ->
+                            arr.optJSONObject(i)?.optString("Name")?.takeIf { it.isNotEmpty() }
+                        }
+                    } else if (resp.code == 404) {
+                        hibpBreaches = emptyList()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
         EmailReconResult(
             email = clean,
             mailProvider = provider,
             gravatarName = gName,
             gravatarBio = gBio,
             gravatarLocation = gLoc,
-            gravatarUrl = gUrl
+            gravatarUrl = gUrl,
+            hibpBreaches = hibpBreaches
         )
     }
 
@@ -718,7 +763,20 @@ object OsintEngine {
                 put("mail_provider", em.mailProvider)
                 put("gravatar_name", em.gravatarName)
                 put("gravatar_url", em.gravatarUrl)
+                em.hibpBreaches?.let { put("hibp_breaches", JSONArray(it)) }
                 put("error", em.error)
+            })
+        }
+        if (report.googleDorks.isNotEmpty()) {
+            root.put("google_dorks", JSONArray().apply {
+                report.googleDorks.forEach { d ->
+                    put(JSONObject().apply {
+                        put("category", d.category)
+                        put("title", d.title)
+                        put("link", d.link)
+                        put("snippet", d.snippet)
+                    })
+                }
             })
         }
         report.phoneMetadata?.let { ph ->
@@ -935,6 +993,70 @@ object OsintEngine {
             if (obj.optString("id") != id) updated.put(obj)
         }
         prefs.edit().putString("dossiers", updated.toString()).apply()
+    }
+
+    private const val API_KEYS_PREFS = "osint_api_keys"
+
+    fun saveApiKeys(context: Context, config: ApiKeysConfig) {
+        context.getSharedPreferences(API_KEYS_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("githubToken", config.githubToken.trim())
+            .putString("googleApiKey", config.googleApiKey.trim())
+            .putString("googleCx", config.googleCx.trim())
+            .putString("hibpApiKey", config.hibpApiKey.trim())
+            .apply()
+    }
+
+    fun loadApiKeys(context: Context): ApiKeysConfig {
+        val prefs = context.getSharedPreferences(API_KEYS_PREFS, Context.MODE_PRIVATE)
+        return ApiKeysConfig(
+            githubToken = prefs.getString("githubToken", "") ?: "",
+            googleApiKey = prefs.getString("googleApiKey", "") ?: "",
+            googleCx = prefs.getString("googleCx", "") ?: "",
+            hibpApiKey = prefs.getString("hibpApiKey", "") ?: ""
+        )
+    }
+
+    suspend fun runGoogleDorks(
+        target: String,
+        isPhone: Boolean,
+        apiKey: String,
+        cx: String
+    ): List<GoogleDorkResult> = withContext(Dispatchers.IO) {
+        if (apiKey.isBlank() || cx.isBlank()) return@withContext emptyList()
+        val queries = if (isPhone) {
+            listOf(
+                "Exact Phone Match" to "\"$target\"",
+                "Social & Paste Mentions" to "\"$target\" (site:pastebin.com OR site:instagram.com OR site:x.com OR site:linkedin.com)"
+            )
+        } else {
+            listOf(
+                "LinkedIn Indexed" to "site:linkedin.com/in/ \"$target\"",
+                "X / Twitter Indexed" to "(site:x.com OR site:twitter.com) \"$target\"",
+                "Instagram / Social Indexed" to "(site:instagram.com OR site:snapchat.com OR site:reddit.com) \"$target\""
+            )
+        }
+
+        val results = mutableListOf<GoogleDorkResult>()
+        queries.forEach { (category, query) ->
+            val url = "https://www.googleapis.com/customsearch/v1" +
+                "?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}" +
+                "&cx=${URLEncoder.encode(cx.trim(), "UTF-8")}" +
+                "&q=${URLEncoder.encode(query, "UTF-8")}&num=5"
+            fetchJson(url)?.optJSONArray("items")?.let { items ->
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    results.add(
+                        GoogleDorkResult(
+                            category = category,
+                            title = item.optString("title"),
+                            link = item.optString("link"),
+                            snippet = item.optString("snippet").replace("\n", " ").trim()
+                        )
+                    )
+                }
+            }
+        }
+        results
     }
 
     fun clearDossiers(context: Context) {
