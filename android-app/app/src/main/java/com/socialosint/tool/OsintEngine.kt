@@ -1,7 +1,10 @@
 package com.socialosint.tool
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import com.google.i18n.phonenumbers.NumberParseException
 import com.google.i18n.phonenumbers.PhoneNumberUtil
@@ -82,6 +85,13 @@ data class ExifResult(
     val fileName: String,
     val tags: Map<String, String> = emptyMap(),
     val error: String? = null
+)
+
+data class AppUpdateInfo(
+    val currentVersion: String,
+    val latestVersion: String,
+    val releaseNotes: String,
+    val apkDownloadUrl: String
 )
 
 data class OsintReport(
@@ -607,5 +617,105 @@ object OsintEngine {
             <h3>Raw JSON</h3><pre>${toJsonReport(report)}</pre>
             </body></html>
         """.trimIndent()
+    }
+
+    private const val GITHUB_LATEST_RELEASE_API =
+        "https://api.github.com/repos/omranjeet2007-design/SocialOSINT/releases/latest"
+
+    fun getCurrentVersionName(context: Context): String {
+        return try {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            info.versionName ?: "1.0.0"
+        } catch (_: Exception) {
+            "1.0.0"
+        }
+    }
+
+    private fun isNewerVersion(latest: String, current: String): Boolean {
+        val lParts = latest.removePrefix("v").split(".").mapNotNull { it.toIntOrNull() }
+        val cParts = current.removePrefix("v").split(".").mapNotNull { it.toIntOrNull() }
+        val maxLen = maxOf(lParts.size, cParts.size)
+        for (i in 0 until maxLen) {
+            val l = lParts.getOrElse(i) { 0 }
+            val c = cParts.getOrElse(i) { 0 }
+            if (l > c) return true
+            if (l < c) return false
+        }
+        return false
+    }
+
+    suspend fun checkForAppUpdate(context: Context): AppUpdateInfo? = withContext(Dispatchers.IO) {
+        val current = getCurrentVersionName(context)
+        val release = fetchJson(GITHUB_LATEST_RELEASE_API) ?: return@withContext null
+        val tag = release.optString("tag_name").removePrefix("v").trim()
+        if (tag.isEmpty() || !isNewerVersion(tag, current)) return@withContext null
+
+        val assets = release.optJSONArray("assets") ?: return@withContext null
+        var apkUrl: String? = null
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optString("name")
+            if (name.endsWith(".apk")) {
+                apkUrl = asset.optString("browser_download_url")
+                break
+            }
+        }
+        if (apkUrl.isNullOrEmpty()) return@withContext null
+
+        AppUpdateInfo(
+            currentVersion = current,
+            latestVersion = tag,
+            releaseNotes = release.optString("body").ifBlank { "New update available on GitHub." },
+            apkDownloadUrl = apkUrl
+        )
+    }
+
+    suspend fun downloadAndInstallApk(
+        context: Context,
+        apkUrl: String,
+        onProgress: (Int) -> Unit
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val updatesDir = java.io.File(context.cacheDir, "updates").apply { mkdirs() }
+            val apkFile = java.io.File(updatesDir, "app-debug.apk")
+            val request = Request.Builder().url(apkUrl).build()
+
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Download failed: HTTP ${resp.code}"))
+                }
+                val body = resp.body ?: return@withContext Result.failure(IllegalStateException("Empty response"))
+                val total = body.contentLength().coerceAtLeast(1L)
+                body.byteStream().use { input ->
+                    apkFile.outputStream().use { output ->
+                        val buffer = ByteArray(8192)
+                        var downloaded = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            onProgress(((downloaded * 100) / total).toInt().coerceIn(0, 100))
+                        }
+                    }
+                }
+            }
+
+            val apkUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            withContext(Dispatchers.Main) {
+                context.startActivity(installIntent)
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 }

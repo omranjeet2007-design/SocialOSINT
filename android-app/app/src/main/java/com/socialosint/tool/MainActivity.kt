@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,6 +42,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +55,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -142,12 +145,69 @@ fun OsintScreen() {
     var isRunning by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<OsintReport?>(null) }
     var showHistory by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var updateProgress by remember { mutableStateOf<Int?>(null) }
+    var updateError by remember { mutableStateOf<String?>(null) }
+    var updateStatusNote by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        availableUpdate = OsintEngine.checkForAppUpdate(context)
+    }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
             val exif = OsintEngine.inspectImageExif(context, uri)
             report = (report ?: OsintReport(targetLabel = exif.fileName)).copy(exifResult = exif)
         }
+    }
+
+    if (availableUpdate != null) {
+        val upd = availableUpdate!!
+        AlertDialog(
+            onDismissRequest = { if (updateProgress == null) availableUpdate = null },
+            containerColor = CardBg,
+            title = { Text("Update Available (v${upd.latestVersion})", color = AccentBlue) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Installed: v${upd.currentVersion}", color = MutedText, fontSize = 13.sp)
+                    Text(upd.releaseNotes, color = Color(0xFFE2E8F0), fontSize = 13.sp)
+                    updateProgress?.let { pct ->
+                        LinearProgressIndicator(progress = { pct / 100f }, modifier = Modifier.fillMaxWidth())
+                        Text("Downloading APK: $pct%", color = AccentBlue, fontSize = 12.sp)
+                    }
+                    updateError?.let { err ->
+                        Text(err, color = ErrorRed, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        updateError = null
+                        updateProgress = 0
+                        scope.launch {
+                            val res = OsintEngine.downloadAndInstallApk(context, upd.apkDownloadUrl) { pct ->
+                                updateProgress = pct
+                            }
+                            updateProgress = null
+                            res.onFailure { updateError = it.message ?: "Update failed" }
+                                .onSuccess { availableUpdate = null }
+                        }
+                    },
+                    enabled = updateProgress == null,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                ) {
+                    Text(if (updateProgress != null) "Downloading..." else "Update Now", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                if (updateProgress == null) {
+                    TextButton(onClick = { availableUpdate = null }) {
+                        Text("Later", color = MutedText)
+                    }
+                }
+            }
+        )
     }
 
     if (showHistory) {
@@ -187,6 +247,19 @@ fun OsintScreen() {
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = CardBg),
                 actions = {
+                    IconButton(onClick = {
+                        scope.launch {
+                            val found = OsintEngine.checkForAppUpdate(context)
+                            if (found != null) {
+                                availableUpdate = found
+                                updateStatusNote = null
+                            } else {
+                                updateStatusNote = "App is up to date (v${OsintEngine.getCurrentVersionName(context)})."
+                            }
+                        }
+                    }) {
+                        Icon(Icons.Default.SystemUpdate, contentDescription = "Check Updates", tint = AccentBlue)
+                    }
                     IconButton(onClick = { showHistory = true }) {
                         Icon(Icons.Default.History, contentDescription = "History", tint = AccentBlue)
                     }
@@ -226,6 +299,13 @@ fun OsintScreen() {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            updateStatusNote?.let { note ->
+                item {
+                    InfoCard {
+                        Text(note, color = FoundGreen, fontSize = 13.sp)
+                    }
+                }
+            }
             item {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = CardBg),
