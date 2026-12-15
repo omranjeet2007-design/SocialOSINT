@@ -15,10 +15,10 @@ android {
         targetSdk = 34
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull()
             ?: (project.findProperty("appVersionCode") as String?)?.toIntOrNull()
-            ?: 1
+            ?: 2
         versionName = (project.findProperty("versionName") as String?)
             ?: (project.findProperty("appVersionName") as String?)
-            ?: "1.0.0"
+            ?: "2.0.0"
     }
 
     signingConfigs {
@@ -79,7 +79,9 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jsoup:jsoup:1.18.1")
-    implementation("com.googlecode.libphonenumber:libphonenumber:8.13.43")
+    implementation("com.googlecode.libphonenumber:libphonenumber:9.0.45")
+    implementation("com.googlecode.libphonenumber:geocoder:3.45")
+    implementation("com.googlecode.libphonenumber:carrier:2.45")
     implementation("com.google.mlkit:text-recognition:16.0.1")
     implementation("com.google.mlkit:image-labeling:17.0.9")
 }

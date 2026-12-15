@@ -1,12 +1,15 @@
 import argparse
 import asyncio
+import email.utils
 import hashlib
 import html
 import json
 import os
-import random
 import re
+import sys
+import time
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime, timezone as dt_timezone
 from urllib.parse import quote_plus, urlparse
 
@@ -16,7 +19,9 @@ import phonenumbers
 from phonenumbers import carrier, geocoder, timezone as pn_timezone
 from PIL import ExifTags, Image
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
+from rich.tree import Tree
 
 console = Console()
 
@@ -32,11 +37,16 @@ SCRAPERAPI_KEY = os.getenv("SCRAPERAPI_KEY", "")
 REDDIT_CLIENT_ID = os.getenv("REDDIT_CLIENT_ID", "")
 REDDIT_CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET", "")
 
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
-    "Mozilla/5.0 (X11; Linux x86_64; rv:125.0) Gecko/20100101 Firefox/125.0",
-]
+APP_VERSION = "2.0.0"
+APP_USER_AGENT = f"SocialOsintTool/{APP_VERSION} (+https://github.com/omranjeet2007-design/SocialOSINT; public-osint-recon)"
+VALID_STATUSES = ("FOUND", "NOT_FOUND", "INCONCLUSIVE", "ERROR")
+DEFAULT_HOST_RATE_LIMIT_SEC = 1.0
+
+DISCLAIMER_TEXT = (
+    "AUTHORISED USE ONLY — Public Data OSINT Reconnaissance. "
+    "Use only on targets who have provided explicit consent or on your own accounts. "
+    "Public data only: no login-wall, CAPTCHA, or anti-bot bypass; no private scraping; no breach-dump scraping."
+)
 
 BUILTIN_SITES = {
     "Instagram": {
@@ -270,32 +280,199 @@ LOGIN_WALL_TITLES = (
     "sign up for twitter",
     "log in to x",
 )
+CAPTCHA_MARKERS = (
+    "cf-challenge",
+    "challenges.cloudflare.com",
+    "/cdn-cgi/challenge-platform",
+    "g-recaptcha",
+    "hcaptcha.com",
+    "cf-turnstile",
+    "just a moment...",
+    "verify you are human",
+    "attention required! | cloudflare",
+    "are you a robot",
+    "bot detection",
+    "/captcha",
+)
+
+CATEGORY_ALIASES = {
+    "coding": "developer",
+    "tech": "developer",
+    "programming": "developer",
+    "art": "creator",
+    "music": "creator",
+    "video": "creator",
+    "blog": "creator",
+}
 
 
-def load_sites(sites_path: str | None, category: str | None = None) -> dict:
-    """Load site definitions from external JSON or built-in sites, optionally filtered by category."""
-    sites = BUILTIN_SITES
-    if sites_path and os.path.exists(sites_path):
-        with open(sites_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, dict) and data:
-                sites = data
+def _normalize_site_entry(name: str, cfg: dict) -> dict:
+    """Normalize either WhatsMyName or legacy site definitions into a unified rule dictionary."""
+    uri_check = cfg.get("uri_check") or cfg.get("url") or ""
+    if "{}" in uri_check and "{account}" not in uri_check:
+        uri_check = uri_check.replace("{}", "{account}")
+    uri_pretty = cfg.get("uri_pretty") or uri_check
+
+    m_strings: list[str] = []
+    for key in ("m_string", "error_text"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            m_strings.append(val.strip())
+    if isinstance(cfg.get("m_strings"), list):
+        m_strings.extend(str(x).strip() for x in cfg["m_strings"] if str(x).strip())
+
+    e_strings: list[str] = []
+    if isinstance(cfg.get("e_string"), str) and cfg["e_string"].strip():
+        e_strings.append(cfg["e_string"].strip())
+    if isinstance(cfg.get("e_strings"), list):
+        e_strings.extend(str(x).strip() for x in cfg["e_strings"] if str(x).strip())
+
+    login_redirects: list[str] = []
+    for key in ("login_redirect_contains", "redirect_contains"):
+        val = cfg.get(key)
+        if isinstance(val, str) and val.strip():
+            login_redirects.append(val.strip())
+        elif isinstance(val, list):
+            login_redirects.extend(str(x).strip() for x in val if str(x).strip())
+
+    not_found_redirects: list[str] = []
+    val_nf = cfg.get("redirect_not_found_contains")
+    if isinstance(val_nf, str) and val_nf.strip():
+        not_found_redirects.append(val_nf.strip())
+    elif isinstance(val_nf, list):
+        not_found_redirects.extend(str(x).strip() for x in val_nf if str(x).strip())
+
+    m_code = cfg.get("m_code")
+    if m_code is None:
+        m_code = cfg.get("error_code", 404)
+    e_code = cfg.get("e_code", 200)
+
+    return {
+        "name": name,
+        "url": uri_check,
+        "pretty_url": uri_pretty,
+        "category": cfg.get("cat") or cfg.get("category") or "General",
+        "e_code": int(e_code) if e_code is not None else 200,
+        "e_strings": list(dict.fromkeys(e_strings)),
+        "m_code": int(m_code) if m_code is not None else 404,
+        "m_strings": list(dict.fromkeys(m_strings)),
+        "login_redirect_contains": list(dict.fromkeys(login_redirects)),
+        "redirect_not_found_contains": list(dict.fromkeys(not_found_redirects)),
+        "scrape_disabled": bool(cfg.get("scrape_disabled", name.strip().lower() == "instagram")),
+    }
+
+
+def parse_sites_payload(data) -> dict:
+    """Parse site rules from either WhatsMyName JSON ({sites: [...]}) or legacy dict format."""
+    parsed: dict = {}
+    if isinstance(data, dict) and isinstance(data.get("sites"), list):
+        for entry in data["sites"]:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("valid") is False:
+                continue
+            name = str(entry.get("name") or "").strip()
+            uri_check = str(entry.get("uri_check") or entry.get("url") or "").strip()
+            if name and uri_check:
+                parsed[name] = _normalize_site_entry(name, entry)
+    elif isinstance(data, list):
+        for entry in data:
+            if not isinstance(entry, dict) or entry.get("valid") is False:
+                continue
+            name = str(entry.get("name") or "").strip()
+            uri_check = str(entry.get("uri_check") or entry.get("url") or "").strip()
+            if name and uri_check:
+                parsed[name] = _normalize_site_entry(name, entry)
+    elif isinstance(data, dict):
+        for name, cfg in data.items():
+            if isinstance(cfg, dict) and (cfg.get("url") or cfg.get("uri_check")):
+                parsed[name] = _normalize_site_entry(name, cfg)
+    return parsed
+
+
+def load_sites(sites_path: str | None = None, category: str | None = None) -> dict:
+    """Load site definitions from external/default sites.json or built-in sites, optionally filtered by category."""
+    default_json = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sites.json")
+    chosen_path = sites_path if (sites_path and os.path.exists(sites_path)) else (default_json if os.path.exists(default_json) else None)
+
+    sites: dict = {}
+    if chosen_path:
+        with open(chosen_path, "r", encoding="utf-8") as f:
+            sites = parse_sites_payload(json.load(f))
+
+    if not sites:
+        sites = parse_sites_payload(BUILTIN_SITES)
 
     if category:
         cat_low = category.strip().lower()
-        filtered = {
-            name: cfg
-            for name, cfg in sites.items()
-            if cfg.get("category", "").lower() == cat_low
-        }
+        filtered = {}
+        for name, cfg in sites.items():
+            raw_cat = cfg.get("category", "").strip().lower()
+            mapped = CATEGORY_ALIASES.get(raw_cat, raw_cat)
+            if raw_cat == cat_low or mapped == cat_low:
+                filtered[name] = cfg
         return filtered or sites
     return sites
 
 
+MAX_PIVOT_DEPTH = 2
+SOCIAL_PLATFORM_DOMAINS = {
+    "github.com", "gitlab.com", "x.com", "twitter.com", "instagram.com", "facebook.com",
+    "linkedin.com", "reddit.com", "bsky.app", "linktr.ee", "medium.com", "dev.to",
+    "keybase.io", "youtube.com", "youtu.be", "twitch.tv", "soundcloud.com", "patreon.com",
+    "behance.net", "dribbble.com", "codepen.io", "kaggle.com", "huggingface.co",
+    "pypi.org", "npmjs.com", "hub.docker.com", "steamcommunity.com", "snapchat.com", "pinterest.com",
+}
+
+SOCIAL_URL_PATTERNS = [
+    ("GitHub", re.compile(r"https?://(?:www\.)?github\.com/([a-zA-Z0-9-]{1,39})(?:[/?#]|$)", re.I)),
+    ("GitLab", re.compile(r"https?://(?:www\.)?gitlab\.com/([a-zA-Z0-9_.-]{2,40})(?:[/?#]|$)", re.I)),
+    ("X (Twitter)", re.compile(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/([a-zA-Z0-9_]{1,15})(?:[/?#]|$)", re.I)),
+    ("Instagram", re.compile(r"https?://(?:www\.)?instagram\.com/([a-zA-Z0-9_.]{1,30})(?:[/?#]|$)", re.I)),
+    ("LinkedIn", re.compile(r"https?://(?:www\.)?linkedin\.com/in/([a-zA-Z0-9_.-]{2,60})(?:[/?#]|$)", re.I)),
+    ("Reddit", re.compile(r"https?://(?:www\.)?reddit\.com/(?:u|user)/([a-zA-Z0-9_-]{2,30})(?:[/?#]|$)", re.I)),
+    ("Bluesky", re.compile(r"https?://bsky\.app/profile/([a-zA-Z0-9.-]+)(?:[/?#]|$)", re.I)),
+    ("Dev.to", re.compile(r"https?://(?:www\.)?dev\.to/([a-zA-Z0-9_]{2,30})(?:[/?#]|$)", re.I)),
+    ("Keybase", re.compile(r"https?://(?:www\.)?keybase\.io/([a-zA-Z0-9_]{2,30})(?:[/?#]|$)", re.I)),
+    ("Medium", re.compile(r"https?://(?:www\.)?medium\.com/@([a-zA-Z0-9_.-]{2,40})(?:[/?#]|$)", re.I)),
+    ("Linktree", re.compile(r"https?://linktr\.ee/([a-zA-Z0-9_.-]{2,40})(?:[/?#]|$)", re.I)),
+    ("Twitch", re.compile(r"https?://(?:www\.)?twitch\.tv/([a-zA-Z0-9_]{2,30})(?:[/?#]|$)", re.I)),
+    ("SoundCloud", re.compile(r"https?://(?:www\.)?soundcloud\.com/([a-zA-Z0-9_-]{2,40})(?:[/?#]|$)", re.I)),
+    ("Patreon", re.compile(r"https?://(?:www\.)?patreon\.com/([a-zA-Z0-9_-]{2,40})(?:[/?#]|$)", re.I)),
+    ("CodePen", re.compile(r"https?://(?:www\.)?codepen\.io/([a-zA-Z0-9_-]{2,40})(?:[/?#]|$)", re.I)),
+    ("Kaggle", re.compile(r"https?://(?:www\.)?kaggle\.com/([a-zA-Z0-9_-]{2,40})(?:[/?#]|$)", re.I)),
+    ("HuggingFace", re.compile(r"https?://(?:www\.)?huggingface\.co/([a-zA-Z0-9_-]{2,40})(?:[/?#]|$)", re.I)),
+]
+RESERVED_SOCIAL_SLUGS = {
+    "about", "explore", "home", "login", "signup", "settings", "privacy", "terms",
+    "help", "support", "search", "share", "intent", "i", "p", "reel", "stories", "watch",
+}
+
+
 def generate_username_variants(username: str) -> list[str]:
-    """Generate common public handle permutations for broader correlation."""
+    """Generate common public handle permutations (separators _, ., and digits) for broader correlation."""
     base = username.strip()
-    candidates = [base, f"{base}_", f"_{base}", f"{base}.dev", f"the{base}"]
+    if not base:
+        return []
+    candidates = [
+        base,
+        f"{base}_",
+        f"_{base}",
+        f"{base}.",
+        f"{base}1",
+        f"{base}01",
+        f"{base}2",
+        f"{base}99",
+        f"{base}.dev",
+        f"the{base}",
+    ]
+    if "." in base:
+        candidates.append(base.replace(".", "_"))
+        candidates.append(base.replace(".", ""))
+    if "_" in base:
+        candidates.append(base.replace("_", "."))
+        candidates.append(base.replace("_", ""))
+
     seen = set()
     variants = []
     for item in candidates:
@@ -304,6 +481,177 @@ def generate_username_variants(username: str) -> list[str]:
             seen.add(low)
             variants.append(item)
     return variants
+
+
+def derive_seeds_from_email(email: str) -> list[str]:
+    """Derive candidate usernames from an email address local part (marked 'generated')."""
+    clean = (email or "").strip().lower()
+    if "@" not in clean:
+        return []
+    local = clean.split("@", 1)[0].split("+", 1)[0]
+    if not local or len(local) < 2:
+        return []
+    raw = [local, local.replace(".", "_"), local.replace("_", "."), re.sub(r"[._-]+", "", local)]
+    out: list[str] = []
+    seen: set[str] = set()
+    for r in raw:
+        r = r.strip("._-")
+        if len(r) >= 2 and r not in seen:
+            seen.add(r)
+            out.append(r)
+    return out
+
+
+def derive_seeds_from_display_name(display_name: str) -> list[str]:
+    """Derive candidate usernames from a full/display name (marked 'generated')."""
+    cleaned = re.sub(r"[^a-zA-Z0-9\s]", " ", (display_name or "").strip().lower())
+    parts = [p for p in cleaned.split() if len(p) >= 2]
+    if len(parts) < 2:
+        return []
+    first, last = parts[0], parts[-1]
+    raw = [
+        f"{first}{last}",
+        f"{first}.{last}",
+        f"{first}_{last}",
+        f"{first}-{last}",
+        f"{first[0]}{last}",
+    ]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if item not in seen and len(item) >= 3:
+            seen.add(item)
+            out.append(item)
+    return out[:5]
+
+
+def generate_candidate_seeds(
+    usernames: list[str] | None = None,
+    emails: list[str] | None = None,
+    names: list[str] | None = None,
+    include_variants: bool = True,
+    primary_source: str = "seed",
+    max_generated: int = 12,
+) -> list[tuple[str, str]]:
+    """Build deduplicated (handle, seed_source) pairs from primary handles, emails, and display names."""
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _push(handle: str, source: str) -> None:
+        h = (handle or "").strip()
+        low = h.lower()
+        if not h or len(low) < 2 or low in seen or low in RESERVED_SOCIAL_SLUGS:
+            return
+        seen.add(low)
+        ordered.append((h, source))
+
+    for u in usernames or []:
+        _push(u, primary_source)
+
+    gen_count = 0
+    for em in emails or []:
+        for h in derive_seeds_from_email(em):
+            if gen_count >= max_generated:
+                break
+            if h.lower() not in seen:
+                _push(h, "generated")
+                gen_count += 1
+
+    for nm in names or []:
+        for h in derive_seeds_from_display_name(nm):
+            if gen_count >= max_generated:
+                break
+            if h.lower() not in seen:
+                _push(h, "generated")
+                gen_count += 1
+
+    if include_variants:
+        for u in usernames or []:
+            for v in generate_username_variants(u):
+                if v.lower() == u.strip().lower():
+                    continue
+                if gen_count >= max_generated:
+                    break
+                if v.lower() not in seen:
+                    _push(v, "generated")
+                    gen_count += 1
+
+    return ordered
+
+
+def extract_pivot_seeds_from_profiles(confirmed_profiles: list[dict], enrichments: dict) -> dict:
+    """Extract new usernames, emails, domains, names, and linked social URLs from confirmed profiles only."""
+    usernames: list[str] = []
+    emails: list[str] = []
+    domains: list[str] = []
+    names: list[str] = []
+    linked_social: list[dict] = []
+    corpus: list[str] = []
+
+    def _add_unique(lst: list[str], val: str | None) -> None:
+        if not val:
+            return
+        v = val.strip()
+        if v and v.lower() not in {x.lower() for x in lst}:
+            lst.append(v)
+
+    for prof in confirmed_profiles:
+        meta = prof.get("metadata") or {}
+        _add_unique(names, meta.get("display_name") or meta.get("ld_name"))
+        for key in ("bio", "ld_description", "public_links", "ld_sameAs", "public_mailto", "external_website"):
+            val = meta.get(key)
+            if isinstance(val, str) and val:
+                corpus.append(val)
+
+    confirmed_handles_low = {str(p.get("username", "")).strip().lower() for p in confirmed_profiles}
+    for src_name, src_data in (enrichments or {}).items():
+        if not isinstance(src_data, dict):
+            continue
+        src_handle = str(src_data.get("login") or src_data.get("username") or src_data.get("name") or "").strip().lower()
+        if confirmed_handles_low and src_handle and src_handle not in confirmed_handles_low and src_name != "github":
+            pass
+        for key in ("name", "full_name", "displayName"):
+            _add_unique(names, src_data.get(key))
+        for key in ("bio", "summary", "description", "public_description", "biography", "blog", "website", "website_url", "externalUrl", "email"):
+            val = src_data.get(key)
+            if isinstance(val, str) and val:
+                corpus.append(val)
+        if src_data.get("twitter_username"):
+            _add_unique(usernames, str(src_data["twitter_username"]).lstrip("@"))
+        for ce in src_data.get("commit_emails") or []:
+            _add_unique(emails, ce)
+        for vp in src_data.get("verified_proofs") or []:
+            corpus.append(str(vp))
+
+    blob = "\n".join(corpus)
+    for m in MENTION_RE.findall(blob):
+        if m.lower() not in RESERVED_SOCIAL_SLUGS:
+            _add_unique(usernames, m)
+    for em in EMAIL_RE.findall(blob):
+        if not em.lower().endswith("users.noreply.github.com"):
+            _add_unique(emails, em.lower())
+    for raw_url in URL_RE.findall(blob):
+        try:
+            host = urlparse(raw_url).netloc.lower().removeprefix("www.")
+            if host and "." in host and host not in SOCIAL_PLATFORM_DOMAINS:
+                _add_unique(domains, host)
+        except Exception:
+            pass
+        for plat, pat in SOCIAL_URL_PATTERNS:
+            match = pat.match(raw_url)
+            if match:
+                handle = match.group(1).strip().removesuffix(".bsky.social")
+                if handle.lower() not in RESERVED_SOCIAL_SLUGS:
+                    _add_unique(usernames, handle)
+                    linked_social.append({"platform": plat, "username": handle, "url": raw_url})
+
+    return {
+        "usernames": usernames,
+        "emails": emails,
+        "domains": domains,
+        "names": names,
+        "linked_social": linked_social,
+    }
 
 
 def _handle_matches_exact(handle: str, candidate: str) -> bool:
@@ -459,43 +807,81 @@ def extract_metadata(raw_html: str, platform: str = "") -> dict:
     return meta
 
 
+class HostRateLimiter:
+    """Enforces sensible per-host minimum request intervals for polite public recon."""
+
+    def __init__(self, min_interval: float = DEFAULT_HOST_RATE_LIMIT_SEC):
+        self.min_interval = max(0.0, float(min_interval))
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._last_request: dict[str, float] = {}
+
+    async def wait(self, url: str) -> None:
+        if self.min_interval <= 0:
+            return
+        host = (urlparse(url).netloc or "").lower()
+        if not host:
+            return
+        lock = self._locks.setdefault(host, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            last = self._last_request.get(host, 0.0)
+            wait_for = self.min_interval - (now - last)
+            if wait_for > 0:
+                await asyncio.sleep(wait_for)
+            self._last_request[host] = time.monotonic()
+
+
+def parse_retry_after(header_val: str | None, attempt: int = 0) -> float:
+    """Parse Retry-After header (seconds or HTTP-date) with bounded exponential backoff fallback."""
+    if header_val:
+        raw = header_val.strip()
+        if raw.isdigit():
+            return float(max(1, min(int(raw), 30)))
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+            if dt is not None:
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=dt_timezone.utc)
+                delta = (dt - datetime.now(dt_timezone.utc)).total_seconds()
+                if delta > 0:
+                    return float(min(delta, 30.0))
+        except Exception:
+            pass
+    return float(min(2.0 * (2 ** attempt), 30.0))
+
+
 async def fetch_with_retry(
     session: aiohttp.ClientSession,
     url: str,
     timeout: int,
     proxy: str | None = None,
     retries: int = 2,
-    use_scraperapi: bool = False,
+    rate_limiter: HostRateLimiter | None = None,
 ):
-    """Fetch a public URL with randomized user-agent, jitter, optional proxy/ScraperAPI, and Retry-After backoff."""
+    """Fetch a public URL with honest User-Agent, per-host rate limiting, and Retry-After 429/503 backoff."""
     last_exc = None
-    client_timeout = aiohttp.ClientTimeout(total=max(timeout, 25) if use_scraperapi else timeout)
-    target = (
-        f"https://api.scraperapi.com/?api_key={quote_plus(SCRAPERAPI_KEY)}&url={quote_plus(url)}"
-        if (use_scraperapi and SCRAPERAPI_KEY)
-        else url
-    )
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
 
     for attempt in range(retries + 1):
         headers = {
-            "User-Agent": random.choice(USER_AGENTS),
+            "User-Agent": APP_USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
         try:
-            await asyncio.sleep(random.uniform(0.15, 0.45))
+            if rate_limiter is not None:
+                await rate_limiter.wait(url)
             async with session.get(
-                target,
+                url,
                 headers=headers,
                 timeout=client_timeout,
                 proxy=proxy,
                 allow_redirects=True,
             ) as resp:
                 status = resp.status
-                final_url = url if (use_scraperapi and SCRAPERAPI_KEY) else str(resp.url)
+                final_url = str(resp.url)
                 if status in (429, 503) and attempt < retries:
-                    retry_after = resp.headers.get("Retry-After", "")
-                    delay = min(int(retry_after), 10) if retry_after.isdigit() else 1.5 * (attempt + 1)
+                    delay = parse_retry_after(resp.headers.get("Retry-After"), attempt)
                     await asyncio.sleep(delay)
                     continue
                 body = await resp.text(errors="ignore")
@@ -503,7 +889,7 @@ async def fetch_with_retry(
         except Exception as exc:
             last_exc = exc
             if attempt < retries:
-                await asyncio.sleep(0.8 * (attempt + 1))
+                await asyncio.sleep(min(1.0 * (2 ** attempt), 10.0))
             else:
                 raise last_exc
 
@@ -544,6 +930,149 @@ def hamming_distance_hex(h1: str, h2: str) -> int:
         return 64
 
 
+def _substitute_account(pattern: str, username: str) -> str:
+    return pattern.replace("{account}", username).replace("{}", username)
+
+
+def _contains_captcha_marker(final_url: str, body: str, metadata: dict | None = None) -> bool:
+    url_low = (final_url or "").lower()
+    body_low = (body or "").lower()
+    title_low = ((metadata or {}).get("page_title") or "").lower()
+    og_low = ((metadata or {}).get("og:title") or "").lower()
+    return any(
+        marker in url_low or marker in body_low or marker in title_low or marker in og_low
+        for marker in CAPTCHA_MARKERS
+    )
+
+
+def classify_site_response(
+    platform: str,
+    config: dict,
+    username: str,
+    target_url: str,
+    status: int | None,
+    final_url: str,
+    body: str,
+    extract_meta: bool = True,
+    seed_source: str = "seed",
+    depth: int = 0,
+) -> dict:
+    """Classify an HTTP profile check strictly into FOUND, NOT_FOUND, INCONCLUSIVE, or ERROR."""
+    norm = _normalize_site_entry(platform, config) if "e_code" not in config else config
+    category = norm.get("category", "General")
+    checked_at = datetime.now(dt_timezone.utc).isoformat()
+
+    def _result(res_status: str, reason: str = "", confidence: str = "LOW", metadata: dict | None = None) -> dict:
+        return {
+            "username": username,
+            "platform": platform,
+            "category": category,
+            "url": target_url,
+            "final_url": final_url or target_url,
+            "status": res_status,
+            "confidence": confidence,
+            "verification_state": "UNVERIFIED" if res_status == "FOUND" else res_status,
+            "reason": reason,
+            "http_status": status,
+            "checked_at_utc": checked_at,
+            "seed_source": seed_source,
+            "depth": depth,
+            "evidence": [],
+            "metadata": metadata or {},
+        }
+
+    if norm.get("scrape_disabled"):
+        return _result(
+            "INCONCLUSIVE",
+            reason="Manual review (scraping disabled; use official Graph API token if available)",
+        )
+
+    if status is None:
+        return _result("ERROR", reason="No HTTP status received")
+
+    if status in (401, 403, 429, 999):
+        return _result("INCONCLUSIVE", reason=f"HTTP {status} auth gate or rate limit")
+
+    final_low = (final_url or target_url).lower()
+    login_redirects = norm.get("login_redirect_contains") or []
+    if any(m.lower() in final_low for m in login_redirects) or any(m in final_low for m in LOGIN_WALL_MARKERS):
+        return _result("INCONCLUSIVE", reason="Redirected to login or auth wall")
+
+    metadata = extract_metadata(body, platform=platform) if body else {}
+    if _contains_captcha_marker(final_low, body, metadata):
+        return _result("INCONCLUSIVE", reason="CAPTCHA or anti-bot challenge detected")
+
+    page_title_low = metadata.get("page_title", "").lower()
+    og_title_low = metadata.get("og:title", "").lower()
+    if any(t in page_title_low for t in LOGIN_WALL_TITLES) or any(t in og_title_low for t in LOGIN_WALL_TITLES):
+        return _result("INCONCLUSIVE", reason="Login-wall title detected")
+
+    nf_redirects = norm.get("redirect_not_found_contains") or []
+    if any(m.lower() in final_low for m in nf_redirects):
+        return _result("NOT_FOUND", reason="Redirected to not-found URL")
+
+    m_code = norm.get("m_code", 404)
+    if status in (404, 410) or (m_code is not None and status == m_code):
+        return _result("NOT_FOUND", reason=f"HTTP {status} not-found status")
+
+    body_low = (body or "").lower()
+    m_strings = [_substitute_account(s, username).lower() for s in norm.get("m_strings", [])]
+    if any(ms in body_low or ms in og_title_low or ms in page_title_low for ms in m_strings if ms):
+        return _result("NOT_FOUND", reason="Site not-found body marker matched")
+
+    if _contains_soft_404(body) or _contains_soft_404(metadata.get("og:title", "")) or _contains_soft_404(metadata.get("page_title", "")):
+        return _result("NOT_FOUND", reason="Soft-404 signature matched")
+
+    if status >= 500:
+        return _result("ERROR", reason=f"HTTP {status} server error")
+
+    e_code = norm.get("e_code", 200)
+    if status != e_code:
+        if 300 <= status < 400:
+            return _result("INCONCLUSIVE", reason=f"Unhandled HTTP {status} redirect")
+        return _result("NOT_FOUND", reason=f"HTTP {status} != expected {e_code}")
+
+    e_strings = [_substitute_account(s, username) for s in norm.get("e_strings", []) if s]
+    e_string_matched = False
+    if e_strings:
+        e_string_matched = any(es.lower() in body_low for es in e_strings)
+        if not e_string_matched:
+            return _result("NOT_FOUND", reason="Expected site profile marker absent")
+
+    strict_candidates = [
+        metadata.get("og:title", ""),
+        metadata.get("og:url", ""),
+        metadata.get("canonical_url", ""),
+        metadata.get("json_username", ""),
+        metadata.get("ld_identifier", ""),
+        metadata.get("ld_alternateName", ""),
+        metadata.get("ld_url", ""),
+    ]
+    secondary_candidates = [
+        metadata.get("twitter:title", ""),
+        metadata.get("page_title", ""),
+        metadata.get("ld_name", ""),
+    ]
+
+    signature_match = any(_handle_matches_exact(username, c) for c in strict_candidates)
+    secondary_match = any(_handle_matches_exact(username, c) for c in secondary_candidates)
+    url_marker_match = e_string_matched and _handle_matches_exact(username, final_url)
+
+    if not (signature_match or secondary_match or url_marker_match):
+        return _result(
+            "NOT_FOUND",
+            reason="Exact target handle absent from metadata and site profile markers",
+        )
+
+    out_meta = metadata if extract_meta else {}
+    return _result(
+        "FOUND",
+        reason="Matched site rules and public profile metadata",
+        confidence="LOW",
+        metadata=out_meta,
+    )
+
+
 async def check_username_site(
     session: aiohttp.ClientSession,
     semaphore: asyncio.Semaphore,
@@ -553,154 +1082,82 @@ async def check_username_site(
     timeout: int,
     extract_meta: bool,
     proxy: str | None,
+    rate_limiter: HostRateLimiter | None = None,
+    seed_source: str = "seed",
+    depth: int = 0,
 ) -> dict:
-    """Validate public profile existence using strict per-platform signature checks, soft-404 filtering, and login-wall detection."""
-    target_url = config["url"].format(quote_plus(username))
-    category = config.get("category", "General")
-    error_type = config.get("error_type", "status_code")
-    error_code = config.get("error_code", 404)
-    error_text = config.get("error_text", "")
-    redirect_guard = config.get("redirect_contains")
+    """Validate public profile existence using data-driven rules, polite rate limiting, and strict classification."""
+    norm = _normalize_site_entry(platform, config) if "e_code" not in config else config
+    encoded = quote_plus(username)
+    target_url = _substitute_account(norm["url"], encoded)
+    category = norm.get("category", "General")
+
+    if norm.get("scrape_disabled"):
+        if platform.strip().lower() == "instagram" and IG_ACCESS_TOKEN and IG_BUSINESS_ID:
+            ig_profile = await fetch_instagram_business_discovery(session, username, timeout, proxy)
+            if ig_profile:
+                meta = {
+                    "display_name": ig_profile.get("name") or ig_profile.get("username") or username,
+                    "bio": ig_profile.get("biography") or "",
+                    "avatar_url": ig_profile.get("avatar_url") or "",
+                    "external_website": ig_profile.get("website") or "",
+                    "public_followers": str(ig_profile.get("followers_count") or ""),
+                    "public_following": str(ig_profile.get("follows_count") or ""),
+                    "public_posts": str(ig_profile.get("media_count") or ""),
+                    "json_username": ig_profile.get("username") or username,
+                }
+                return {
+                    "username": username,
+                    "platform": platform,
+                    "category": category,
+                    "url": target_url,
+                    "final_url": f"https://www.instagram.com/{quote_plus(ig_profile.get('username') or username)}/",
+                    "status": "FOUND",
+                    "confidence": "MEDIUM",
+                    "verification_state": "CORROBORATED",
+                    "reason": "Verified via official Instagram Graph API Business Discovery",
+                    "http_status": 200,
+                    "checked_at_utc": datetime.now(dt_timezone.utc).isoformat(),
+                    "seed_source": seed_source,
+                    "depth": depth,
+                    "evidence": [],
+                    "metadata": meta if extract_meta else {},
+                }
+        return classify_site_response(
+            platform=platform,
+            config=norm,
+            username=username,
+            target_url=target_url,
+            status=None,
+            final_url=target_url,
+            body="",
+            extract_meta=extract_meta,
+            seed_source=seed_source,
+            depth=depth,
+        )
 
     async with semaphore:
         try:
             status, final_url, body = await fetch_with_retry(
-                session, target_url, timeout=timeout, proxy=proxy
+                session, target_url, timeout=timeout, proxy=proxy, rate_limiter=rate_limiter
             )
-            final_low = final_url.lower()
-
-            if SCRAPERAPI_KEY and (
-                status in (401, 403, 429, 999)
-                or (redirect_guard and redirect_guard in final_url)
-                or any(m in final_low for m in LOGIN_WALL_MARKERS)
-            ):
-                status, final_url, body = await fetch_with_retry(
-                    session, target_url, timeout=timeout, proxy=proxy, use_scraperapi=True
-                )
-                final_low = final_url.lower()
-
-            if (redirect_guard and redirect_guard in final_url) or any(m in final_low for m in LOGIN_WALL_MARKERS):
-                return {
-                    "username": username,
-                    "platform": platform,
-                    "category": category,
-                    "url": target_url,
-                    "final_url": final_url,
-                    "status": "UNVERIFIED",
-                    "confidence": "LOW",
-                    "reason": "Login or challenge redirect",
-                    "http_status": status,
-                    "metadata": {},
-                }
-
-            if status in (401, 403, 429, 999):
-                return {
-                    "username": username,
-                    "platform": platform,
-                    "category": category,
-                    "url": target_url,
-                    "final_url": final_url,
-                    "status": "UNVERIFIED",
-                    "confidence": "LOW",
-                    "reason": f"HTTP {status} rate-limit or auth gate",
-                    "http_status": status,
-                    "metadata": {},
-                }
-
-            metadata = extract_metadata(body, platform=platform)
-            page_title_low = metadata.get("page_title", "").lower()
-            og_title_low = metadata.get("og:title", "").lower()
-            if any(t in page_title_low for t in LOGIN_WALL_TITLES) or any(t in og_title_low for t in LOGIN_WALL_TITLES):
-                return {
-                    "username": username,
-                    "platform": platform,
-                    "category": category,
-                    "url": target_url,
-                    "final_url": final_url,
-                    "status": "UNVERIFIED",
-                    "confidence": "LOW",
-                    "reason": "Login-wall title detected",
-                    "http_status": status,
-                    "metadata": {},
-                }
-
-            soft_404 = (
-                status != 200
-                or status == error_code
-                or _contains_soft_404(body, error_text if error_type == "text" else "")
-                or _contains_soft_404(metadata.get("og:title", ""))
-                or _contains_soft_404(metadata.get("page_title", ""))
+            result = classify_site_response(
+                platform=platform,
+                config=norm,
+                username=username,
+                target_url=target_url,
+                status=status,
+                final_url=final_url,
+                body=body,
+                extract_meta=extract_meta,
+                seed_source=seed_source,
+                depth=depth,
             )
-            if soft_404:
-                return {
-                    "username": username,
-                    "platform": platform,
-                    "category": category,
-                    "url": target_url,
-                    "final_url": final_url,
-                    "status": "NOT_FOUND",
-                    "confidence": "LOW",
-                    "reason": f"HTTP {status} or soft-404 signature",
-                    "http_status": status,
-                    "metadata": {},
-                }
-
-            strict_candidates = [
-                metadata.get("og:title", ""),
-                metadata.get("og:url", ""),
-                metadata.get("canonical_url", ""),
-                metadata.get("json_username", ""),
-                metadata.get("ld_identifier", ""),
-                metadata.get("ld_alternateName", ""),
-                metadata.get("ld_url", ""),
-            ]
-            secondary_candidates = [
-                metadata.get("twitter:title", ""),
-                metadata.get("page_title", ""),
-                metadata.get("ld_name", ""),
-            ]
-
-            signature_match = any(_handle_matches_exact(username, c) for c in strict_candidates)
-            secondary_match = any(_handle_matches_exact(username, c) for c in secondary_candidates)
-
-            if signature_match:
-                confidence = "HIGH"
-                res_status = "FOUND"
-            elif secondary_match:
-                confidence = "MEDIUM"
-                res_status = "FOUND"
-            else:
-                return {
-                    "username": username,
-                    "platform": platform,
-                    "category": category,
-                    "url": target_url,
-                    "final_url": final_url,
-                    "status": "NOT_FOUND",
-                    "confidence": "LOW",
-                    "reason": "Exact target handle absent from og:title, og:url, canonical URL, and profile JSON",
-                    "http_status": status,
-                    "metadata": {},
-                }
-
-            if not extract_meta:
-                metadata = {}
-            elif metadata.get("avatar_url"):
-                ahash = await compute_avatar_ahash(session, metadata["avatar_url"], timeout, proxy)
+            if result["status"] == "FOUND" and extract_meta and result["metadata"].get("avatar_url"):
+                ahash = await compute_avatar_ahash(session, result["metadata"]["avatar_url"], timeout, proxy)
                 if ahash:
-                    metadata["avatar_ahash"] = ahash
-
-            return {
-                "username": username,
-                "platform": platform,
-                "category": category,
-                "url": target_url,
-                "final_url": final_url,
-                "status": res_status,
-                "confidence": confidence,
-                "http_status": status,
-                "metadata": metadata,
-            }
+                    result["metadata"]["avatar_ahash"] = ahash
+            return result
         except Exception as exc:
             return {
                 "username": username,
@@ -708,11 +1165,75 @@ async def check_username_site(
                 "category": category,
                 "url": target_url,
                 "final_url": target_url,
-                "status": f"ERROR ({type(exc).__name__})",
+                "status": "ERROR",
                 "confidence": "LOW",
+                "verification_state": "ERROR",
+                "reason": f"{type(exc).__name__}: {exc}",
                 "http_status": None,
+                "checked_at_utc": datetime.now(dt_timezone.utc).isoformat(),
+                "seed_source": seed_source,
+                "depth": depth,
+                "evidence": [],
                 "metadata": {},
             }
+
+
+async def fetch_instagram_business_discovery(
+    session: aiohttp.ClientSession,
+    username: str,
+    timeout: int,
+    proxy: str | None = None,
+) -> dict | None:
+    """Query ONLY the official Instagram Graph API Business Discovery endpoint with user-supplied credentials."""
+    if not IG_ACCESS_TOKEN or not IG_BUSINESS_ID:
+        return None
+    clean_user = username.strip()
+    fields = (
+        f"business_discovery.username({clean_user})"
+        "{username,name,biography,profile_picture_url,followers_count,follows_count,media_count,website,"
+        "media.limit(6){caption,media_type,media_url,thumbnail_url,timestamp,like_count,comments_count,permalink}}"
+    )
+    ig_url = (
+        f"https://graph.facebook.com/v19.0/{quote_plus(IG_BUSINESS_ID)}"
+        f"?fields={quote_plus(fields)}&access_token={quote_plus(IG_ACCESS_TOKEN)}"
+    )
+    try:
+        async with session.get(
+            ig_url,
+            headers={"User-Agent": APP_USER_AGENT},
+            timeout=aiohttp.ClientTimeout(total=timeout),
+            proxy=proxy,
+        ) as resp:
+            if resp.status != 200:
+                return None
+            bd = (await resp.json()).get("business_discovery") or {}
+            if not bd.get("username"):
+                return None
+            media_items = (bd.get("media") or {}).get("data") or []
+            return {
+                "username": bd.get("username"),
+                "name": bd.get("name"),
+                "biography": bd.get("biography"),
+                "avatar_url": bd.get("profile_picture_url"),
+                "followers_count": bd.get("followers_count"),
+                "follows_count": bd.get("follows_count"),
+                "media_count": bd.get("media_count"),
+                "website": bd.get("website"),
+                "recent_posts": [
+                    {
+                        "title": m.get("media_type", "POST"),
+                        "caption": (m.get("caption") or "")[:240],
+                        "timestamp": (m.get("timestamp") or "")[:10],
+                        "likes": m.get("like_count", 0),
+                        "comments": m.get("comments_count", 0),
+                        "media_url": m.get("thumbnail_url") or m.get("media_url") or "",
+                        "url": m.get("permalink") or "",
+                    }
+                    for m in media_items[:6]
+                ],
+            }
+    except Exception:
+        return None
 
 
 async def run_username_recon(
@@ -722,9 +1243,13 @@ async def run_username_recon(
     timeout: int,
     extract_meta: bool,
     proxy: str | None = None,
+    seed_sources: dict[str, str] | None = None,
+    depth: int = 0,
+    rate_limit_sec: float = DEFAULT_HOST_RATE_LIMIT_SEC,
 ) -> list:
-    """Run concurrent username checks across all configured sites and username variants."""
+    """Run concurrent username checks across all configured sites with per-host rate limiting."""
     semaphore = asyncio.Semaphore(concurrency)
+    rate_limiter = HostRateLimiter(min_interval=rate_limit_sec)
     connector = aiohttp.TCPConnector(limit=concurrency * 2)
     async with aiohttp.ClientSession(connector=connector) as session:
         tasks = [
@@ -737,6 +1262,9 @@ async def run_username_recon(
                 timeout=timeout,
                 extract_meta=extract_meta,
                 proxy=proxy,
+                rate_limiter=rate_limiter,
+                seed_source=(seed_sources or {}).get(handle.lower(), "seed"),
+                depth=depth,
             )
             for handle in usernames
             for platform, cfg in sites.items()
@@ -810,11 +1338,11 @@ async def fetch_public_enrichments(
     client_timeout = aiohttp.ClientTimeout(total=timeout)
     clean_user = username.strip()
     encoded = quote_plus(clean_user)
-    headers = {"User-Agent": "SocialOsintTool-PublicRecon/2.1"}
+    headers = {"User-Agent": APP_USER_AGENT}
     enrichments: dict = {}
 
     async with aiohttp.ClientSession() as session:
-        # 1. GitHub REST API (profile + recent/starred repos)
+        # 1. GitHub REST API (profile + repos + public commit emails; note 60/hr unauthenticated limit)
         gh_headers = {**headers, "Accept": "application/vnd.github+json"}
         if GITHUB_TOKEN:
             gh_headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
@@ -825,7 +1353,14 @@ async def fetch_public_enrichments(
                 timeout=client_timeout,
                 proxy=proxy,
             ) as resp:
-                if resp.status == 200:
+                rate_remaining = resp.headers.get("X-RateLimit-Remaining", "")
+                rate_limit = resp.headers.get("X-RateLimit-Limit", "60" if not GITHUB_TOKEN else "5000")
+                if resp.status == 403 and rate_remaining == "0":
+                    enrichments["github"] = {
+                        "rate_limited": True,
+                        "rate_limit_note": f"GitHub API rate limit exhausted ({rate_limit}/hr). Set GITHUB_TOKEN for 5000/hr.",
+                    }
+                elif resp.status == 200:
                     d = await resp.json()
                     gh_data = {
                         k: d.get(k)
@@ -836,14 +1371,19 @@ async def fetch_public_enrichments(
                         )
                         if d.get(k) not in (None, "")
                     }
+                    gh_data["rate_limit_note"] = (
+                        f"Authenticated ({rate_remaining or '?'}/{rate_limit}/hr)"
+                        if GITHUB_TOKEN
+                        else f"Unauthenticated ({rate_remaining or '?'}/{rate_limit}/hr limit)"
+                    )
                     async with session.get(
                         f"https://api.github.com/users/{encoded}/repos?sort=updated&per_page=8",
                         headers=gh_headers,
                         timeout=client_timeout,
                         proxy=proxy,
                     ) as r_resp:
-                        if r_resp.status == 200:
-                            repos = await r_resp.json()
+                        repos = await r_resp.json() if r_resp.status == 200 else []
+                        if isinstance(repos, list):
                             gh_data["recent_posts"] = [
                                 {
                                     "title": r.get("name", ""),
@@ -857,6 +1397,69 @@ async def fetch_public_enrichments(
                                 }
                                 for r in repos[:6]
                             ]
+                    # Extract public commit emails from public PushEvents (1 frugal API call)
+                    commit_emails: list[str] = []
+                    noreply_emails: list[str] = []
+                    commit_names: list[str] = []
+                    async with session.get(
+                        f"https://api.github.com/users/{encoded}/events/public?per_page=30",
+                        headers=gh_headers,
+                        timeout=client_timeout,
+                        proxy=proxy,
+                    ) as ev_resp:
+                        if ev_resp.status == 200:
+                            events = await ev_resp.json()
+                            if isinstance(events, list):
+                                for ev in events:
+                                    if ev.get("type") != "PushEvent":
+                                        continue
+                                    for c in (ev.get("payload") or {}).get("commits") or []:
+                                        author = c.get("author") or {}
+                                        em = (author.get("email") or "").strip().lower()
+                                        nm = (author.get("name") or "").strip()
+                                        if nm and nm not in commit_names:
+                                            commit_names.append(nm)
+                                        if em and EMAIL_RE.fullmatch(em):
+                                            if em.endswith("users.noreply.github.com"):
+                                                if em not in noreply_emails:
+                                                    noreply_emails.append(em)
+                                            elif em not in commit_emails:
+                                                commit_emails.append(em)
+                    # Fallback: inspect up to 2 non-fork owned repos if PushEvents yielded no public commit emails
+                    rem_int = int(rate_remaining) if str(rate_remaining).isdigit() else 15
+                    if not commit_emails and isinstance(repos, list) and rem_int > 10:
+                        owned = [r for r in repos if isinstance(r, dict) and not r.get("fork")][:2]
+                        for repo in owned:
+                            full_name = repo.get("full_name")
+                            if not full_name:
+                                continue
+                            async with session.get(
+                                f"https://api.github.com/repos/{full_name}/commits?per_page=5",
+                                headers=gh_headers,
+                                timeout=client_timeout,
+                                proxy=proxy,
+                            ) as c_resp:
+                                if c_resp.status == 200:
+                                    commits = await c_resp.json()
+                                    if isinstance(commits, list):
+                                        for c in commits:
+                                            ca = ((c.get("commit") or {}).get("author") or {})
+                                            em = (ca.get("email") or "").strip().lower()
+                                            nm = (ca.get("name") or "").strip()
+                                            if nm and nm not in commit_names:
+                                                commit_names.append(nm)
+                                            if em and EMAIL_RE.fullmatch(em):
+                                                if em.endswith("users.noreply.github.com"):
+                                                    if em not in noreply_emails:
+                                                        noreply_emails.append(em)
+                                                elif em not in commit_emails:
+                                                    commit_emails.append(em)
+                    if commit_emails:
+                        gh_data["commit_emails"] = commit_emails[:10]
+                    if noreply_emails:
+                        gh_data["noreply_emails"] = noreply_emails[:5]
+                    if commit_names:
+                        gh_data["commit_author_names"] = commit_names[:5]
                     enrichments["github"] = gh_data
         except Exception:
             pass
@@ -1104,42 +1707,8 @@ async def fetch_public_enrichments(
             except Exception:
                 pass
 
-        # 8. Optional Apify public-data connectors (when APIFY_API_TOKEN is configured)
+        # 8. Optional Apify public-data connectors (X/Twitter only; Instagram scraping disabled per policy)
         if APIFY_API_TOKEN:
-            if "instagram_business_discovery" not in enrichments:
-                ig_items = await _run_apify_actor_sync(
-                    session,
-                    "apify~instagram-profile-scraper",
-                    {"usernames": [clean_user]},
-                    timeout,
-                    proxy,
-                )
-                if ig_items:
-                    ig = ig_items[0]
-                    enrichments["instagram_apify"] = {
-                        "username": ig.get("username"),
-                        "fullName": ig.get("fullName"),
-                        "biography": ig.get("biography"),
-                        "verified": bool(ig.get("verified")),
-                        "avatar_url": ig.get("profilePicUrlHD") or ig.get("profilePicUrl"),
-                        "followersCount": ig.get("followersCount"),
-                        "followsCount": ig.get("followsCount"),
-                        "postsCount": ig.get("postsCount"),
-                        "externalUrl": ig.get("externalUrl"),
-                        "recent_posts": [
-                            {
-                                "title": p.get("type", "Post"),
-                                "caption": (p.get("caption") or "")[:240],
-                                "timestamp": str(p.get("timestamp") or "")[:10],
-                                "likes": p.get("likesCount", 0),
-                                "comments": p.get("commentsCount", 0),
-                                "media_url": p.get("displayUrl") or "",
-                                "url": p.get("url") or "",
-                            }
-                            for p in (ig.get("latestPosts") or [])[:6]
-                        ],
-                    }
-
             x_items = await _run_apify_actor_sync(
                 session,
                 "apidojo~twitter-user-scraper",
@@ -1260,7 +1829,7 @@ async def run_email_recon(
     hibp_key: str = "",
     proxy: str | None = None,
 ) -> dict:
-    """Perform public Gravatar, MX mail-provider, and optional HIBP recon for an email address."""
+    """Perform public Gravatar, MX, PGP keyserver, GitHub commit-email, and optional HIBP recon."""
     clean = email.strip().lower()
     if not EMAIL_RE.fullmatch(clean):
         return {"error": "Invalid email format."}
@@ -1273,18 +1842,23 @@ async def run_email_recon(
     result: dict = {
         "email": clean,
         "domain": domain,
+        "generated_username_seeds": derive_seeds_from_email(clean),
         "gravatar_avatar_url": f"https://www.gravatar.com/avatar/{md5_hash}?d=404",
         "gravatar_profile": None,
         "mx_records": [],
         "mail_provider": "Unknown",
+        "pgp_keys": [],
+        "github_matches": [],
         "hibp_breaches": None,
     }
 
+    headers = {"User-Agent": APP_USER_AGENT}
     async with aiohttp.ClientSession() as session:
-        # Gravatar public JSON
+        # 1. Gravatar public JSON
         try:
             async with session.get(
                 f"https://en.gravatar.com/{sha256_hash}.json",
+                headers=headers,
                 timeout=client_timeout,
                 proxy=proxy,
             ) as resp:
@@ -1296,29 +1870,127 @@ async def run_email_recon(
                             f"{acc.get('shortname')}: {acc.get('url')}"
                             for acc in entry.get("accounts", [])
                         ]
+                        urls = [
+                            f"{u.get('title', 'Link')}: {u.get('value')}"
+                            for u in entry.get("urls", [])
+                            if u.get("value")
+                        ]
                         result["gravatar_profile"] = {
                             "displayName": entry.get("displayName"),
                             "preferredUsername": entry.get("preferredUsername"),
                             "currentLocation": entry.get("currentLocation"),
                             "aboutMe": entry.get("aboutMe"),
                             "profileUrl": entry.get("profileUrl"),
+                            "thumbnailUrl": entry.get("thumbnailUrl"),
                             "accounts": accounts[:8],
+                            "urls": urls[:8],
                         }
         except Exception:
             pass
 
-        # Domain MX lookup
+        # 2. Domain MX lookup
         mx = await doh_lookup(session, domain, "MX", timeout, proxy)
         result["mx_records"] = mx
         result["mail_provider"] = detect_mail_provider(mx)
 
-        # Optional HIBP check (only if user supplies an API key)
+        # 3. Public PGP keyserver lookup (keys.openpgp.org + keyserver.ubuntu.com HKP)
+        pgp_keys: list[dict] = []
+        try:
+            async with session.get(
+                f"https://keys.openpgp.org/vks/v1/by-email/{quote_plus(clean)}",
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    pgp_keys.append({
+                        "source": "keys.openpgp.org",
+                        "key_id": "Verified public key available",
+                        "url": f"https://keys.openpgp.org/search?q={quote_plus(clean)}",
+                    })
+        except Exception:
+            pass
+
+        try:
+            async with session.get(
+                f"https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search={quote_plus(clean)}",
+                headers=headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    txt = await resp.text(errors="ignore")
+                    current_key: dict | None = None
+                    for line in txt.splitlines():
+                        parts = line.split(":")
+                        if line.startswith("pub:") and len(parts) >= 5:
+                            created_ts = int(parts[4]) if parts[4].isdigit() else 0
+                            created_str = datetime.fromtimestamp(created_ts, dt_timezone.utc).strftime("%Y-%m-%d") if created_ts else ""
+                            current_key = {
+                                "source": "keyserver.ubuntu.com",
+                                "key_id": parts[1],
+                                "created": created_str,
+                                "uid": "",
+                            }
+                            pgp_keys.append(current_key)
+                        elif line.startswith("uid:") and current_key is not None and not current_key.get("uid") and len(parts) >= 2:
+                            current_key["uid"] = parts[1][:160]
+                        if len(pgp_keys) >= 6:
+                            break
+        except Exception:
+            pass
+        result["pgp_keys"] = pgp_keys[:6]
+
+        # 4. GitHub public commit-email & user search
+        gh_headers = {**headers, "Accept": "application/vnd.github+json"}
+        if GITHUB_TOKEN:
+            gh_headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+        gh_matches: list[dict] = []
+        try:
+            async with session.get(
+                f"https://api.github.com/search/users?q={quote_plus(clean)}+in:email&per_page=5",
+                headers=gh_headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    for item in (await resp.json()).get("items", [])[:5]:
+                        gh_matches.append({
+                            "kind": "user_search",
+                            "login": item.get("login", ""),
+                            "url": item.get("html_url", ""),
+                        })
+        except Exception:
+            pass
+
+        try:
+            async with session.get(
+                f"https://api.github.com/search/commits?q={quote_plus(f'author-email:{clean}')}&per_page=5",
+                headers=gh_headers,
+                timeout=client_timeout,
+                proxy=proxy,
+            ) as resp:
+                if resp.status == 200:
+                    for item in (await resp.json()).get("items", [])[:5]:
+                        author = item.get("author") or {}
+                        repo = item.get("repository") or {}
+                        gh_matches.append({
+                            "kind": "commit_email",
+                            "login": author.get("login") or ((item.get("commit") or {}).get("author") or {}).get("name", ""),
+                            "repo": repo.get("full_name", ""),
+                            "url": item.get("html_url", ""),
+                        })
+        except Exception:
+            pass
+        result["github_matches"] = gh_matches[:8]
+
+        # 5. Optional HIBP check (only if user supplies an API key)
         key = hibp_key or HIBP_API_KEY
         if key:
             try:
                 async with session.get(
                     f"https://haveibeenpwned.com/api/v3/breachedaccount/{quote_plus(clean)}?truncateResponse=true",
-                    headers={"hibp-api-key": key, "user-agent": "SocialOsintTool-PublicRecon"},
+                    headers={"hibp-api-key": key, "user-agent": APP_USER_AGENT},
                     timeout=client_timeout,
                     proxy=proxy,
                 ) as resp:
@@ -1426,6 +2098,192 @@ def inspect_image_exif(image_path: str) -> dict:
             return info
     except Exception as exc:
         return {"error": f"Unable to read image: {exc}"}
+
+
+def _normalize_website_url(url: str | None) -> str:
+    if not url:
+        return ""
+    u = url.strip().lower()
+    if not u:
+        return ""
+    if not u.startswith(("http://", "https://")) and "." in u:
+        u = "https://" + u
+    try:
+        parsed = urlparse(u)
+        host = parsed.netloc.removeprefix("www.")
+        path = parsed.path.rstrip("/")
+        return f"{host}{path}" if host else ""
+    except Exception:
+        return ""
+
+
+def _enrich_item_metadata_from_apis(item: dict, enrichments: dict) -> dict:
+    """Return effective metadata for a FOUND item, merged with official API enrichment fields."""
+    meta = dict(item.get("metadata") or {})
+    plat = item.get("platform", "").lower()
+    handle = item.get("username", "").lower()
+    if plat == "github" and isinstance(enrichments.get("github"), dict):
+        g = enrichments["github"]
+        if str(g.get("login", "")).lower() == handle or not g.get("login"):
+            if g.get("name") and not meta.get("display_name"):
+                meta["display_name"] = str(g["name"])
+            if g.get("bio") and not meta.get("bio"):
+                meta["bio"] = str(g["bio"])
+            if g.get("blog") and not meta.get("external_website"):
+                meta["external_website"] = str(g["blog"])
+    elif plat == "dev.to" and isinstance(enrichments.get("devto"), dict):
+        dv = enrichments["devto"]
+        if dv.get("name") and not meta.get("display_name"):
+            meta["display_name"] = str(dv["name"])
+        if dv.get("summary") and not meta.get("bio"):
+            meta["bio"] = str(dv["summary"])
+        if dv.get("website_url") and not meta.get("external_website"):
+            meta["external_website"] = str(dv["website_url"])
+    elif plat == "bluesky" and isinstance(enrichments.get("bluesky"), dict):
+        b = enrichments["bluesky"]
+        if b.get("displayName") and not meta.get("display_name"):
+            meta["display_name"] = str(b["displayName"])
+        if b.get("description") and not meta.get("bio"):
+            meta["bio"] = str(b["description"])
+    elif plat == "reddit" and isinstance(enrichments.get("reddit"), dict):
+        r = enrichments["reddit"]
+        if r.get("title") and not meta.get("display_name"):
+            meta["display_name"] = str(r["title"])
+        if r.get("public_description") and not meta.get("bio"):
+            meta["bio"] = str(r["public_description"])
+    return meta
+
+
+def score_findings_with_evidence(username_recon: list[dict], enrichments: dict | None = None) -> list[dict]:
+    """Compute confidence (HIGH/MEDIUM/LOW) and corroborating evidence list for every FOUND finding."""
+    enrich = enrichments or {}
+    now_ts = datetime.now(dt_timezone.utc).isoformat()
+    found_items = [item for item in username_recon if item.get("status") == "FOUND"]
+
+    eff_meta = {id(item): _enrich_item_metadata_from_apis(item, enrich) for item in found_items}
+    evidence_map: dict[int, list[dict]] = {id(item): [] for item in found_items}
+
+    def _add_ev(item: dict, kind: str, description: str, source_url: str, weight: int) -> None:
+        lst = evidence_map[id(item)]
+        if any(e["kind"] == kind and e["description"] == description for e in lst):
+            return
+        lst.append({
+            "kind": kind,
+            "description": description,
+            "source_url": source_url,
+            "timestamp_utc": item.get("checked_at_utc") or now_ts,
+            "weight": weight,
+        })
+
+    # 1. Keybase verified cryptographic proofs
+    kb = enrich.get("keybase") or {}
+    kb_proofs = kb.get("verified_proofs") or []
+    if kb_proofs:
+        kb_url = f"https://keybase.io/{kb.get('username') or ''}"
+        for item in found_items:
+            p_low = item["platform"].lower()
+            h_low = item["username"].lower()
+            if p_low == "keybase":
+                _add_ev(item, "keybase_proof", f"Keybase verified public proof(s): {len(kb_proofs)}", kb_url, 3)
+            else:
+                for proof in kb_proofs:
+                    p_str = str(proof).lower()
+                    if (p_low.split()[0] in p_str or p_low in p_str) and h_low in p_str:
+                        _add_ev(item, "keybase_proof", f"Cryptographically verified in Keybase proof ({proof})", kb_url, 3)
+
+    # 2. Pairwise corroboration across FOUND profiles
+    for i in range(len(found_items)):
+        a = found_items[i]
+        ma = eff_meta[id(a)]
+        a_url = (a.get("final_url") or a.get("url") or "").lower().rstrip("/")
+
+        # rel="me" links pointing to another found profile
+        rel_me_links = [x.strip() for x in (ma.get("public_links") or "").split(",") if x.strip()]
+        same_as_links = [x.strip() for x in (ma.get("ld_sameAs") or "").split(",") if x.strip()]
+        a_web = _normalize_website_url(ma.get("external_website"))
+        a_bio = (ma.get("bio") or "").strip().lower()
+        a_name = (ma.get("display_name") or ma.get("ld_name") or "").strip().lower()
+        a_hash = ma.get("avatar_ahash")
+
+        for j in range(i + 1, len(found_items)):
+            b = found_items[j]
+            mb = eff_meta[id(b)]
+            b_url = (b.get("final_url") or b.get("url") or "").lower().rstrip("/")
+            b_rel_me = [x.strip() for x in (mb.get("public_links") or "").split(",") if x.strip()]
+            b_same_as = [x.strip() for x in (mb.get("ld_sameAs") or "").split(",") if x.strip()]
+            b_web = _normalize_website_url(mb.get("external_website"))
+            b_bio = (mb.get("bio") or "").strip().lower()
+            b_name = (mb.get("display_name") or mb.get("ld_name") or "").strip().lower()
+            b_hash = mb.get("avatar_ahash")
+
+            # Avatar perceptual hash
+            if a_hash and b_hash and hamming_distance_hex(a_hash, b_hash) <= 4:
+                dist = hamming_distance_hex(a_hash, b_hash)
+                _add_ev(a, "avatar_ahash", f"Matching avatar perceptual hash with {b['platform']} (aHash distance {dist})", b.get("final_url", ""), 3)
+                _add_ev(b, "avatar_ahash", f"Matching avatar perceptual hash with {a['platform']} (aHash distance {dist})", a.get("final_url", ""), 3)
+
+            # Same bio text
+            if len(a_bio) >= 18 and len(b_bio) >= 18 and (a_bio == b_bio or a_bio[:32] in b_bio or b_bio[:32] in a_bio):
+                _add_ev(a, "shared_bio", f"Matching bio text with {b['platform']}", b.get("final_url", ""), 2)
+                _add_ev(b, "shared_bio", f"Matching bio text with {a['platform']}", a.get("final_url", ""), 2)
+
+            # Same linked website
+            if a_web and b_web and a_web == b_web:
+                _add_ev(a, "shared_website", f"Shares linked website '{a_web}' with {b['platform']}", b.get("final_url", ""), 2)
+                _add_ev(b, "shared_website", f"Shares linked website '{b_web}' with {a['platform']}", a.get("final_url", ""), 2)
+
+            # Same display name (non-trivial)
+            if len(a_name) >= 3 and a_name == b_name:
+                _add_ev(a, "shared_display_name", f"Same display name '{a_name}' on {b['platform']}", b.get("final_url", ""), 1)
+                _add_ev(b, "shared_display_name", f"Same display name '{b_name}' on {a['platform']}", a.get("final_url", ""), 1)
+
+            # rel="me" backlinks
+            if any(b_url and b_url in link.lower() for link in rel_me_links):
+                _add_ev(a, "rel_me", f"Links via rel=\"me\" to {b['platform']}", b.get("final_url", ""), 3)
+                _add_ev(b, "rel_me", f"Verified via rel=\"me\" link from {a['platform']}", a.get("final_url", ""), 3)
+            if any(a_url and a_url in link.lower() for link in b_rel_me):
+                _add_ev(b, "rel_me", f"Links via rel=\"me\" to {a['platform']}", a.get("final_url", ""), 3)
+                _add_ev(a, "rel_me", f"Verified via rel=\"me\" link from {b['platform']}", b.get("final_url", ""), 3)
+
+            # Direct cross-links (sameAs / bio URL / external_website)
+            a_all_links = " ".join(same_as_links + [ma.get("bio") or "", ma.get("external_website") or ""]).lower()
+            b_all_links = " ".join(b_same_as + [mb.get("bio") or "", mb.get("external_website") or ""]).lower()
+            if b_url and b_url in a_all_links:
+                _add_ev(a, "cross_link", f"Cross-links directly to {b['platform']}", b.get("final_url", ""), 3)
+                _add_ev(b, "cross_link", f"Cross-linked from {a['platform']}", a.get("final_url", ""), 3)
+            if a_url and a_url in b_all_links:
+                _add_ev(b, "cross_link", f"Cross-links directly to {a['platform']}", a.get("final_url", ""), 3)
+                _add_ev(a, "cross_link", f"Cross-linked from {b['platform']}", b.get("final_url", ""), 3)
+
+    # 3. GitHub twitter_username cross-link
+    gh = enrich.get("github") or {}
+    gh_tw = (gh.get("twitter_username") or "").strip().lstrip("@").lower()
+    if gh_tw:
+        gh_item = next((x for x in found_items if x["platform"].lower() == "github"), None)
+        tw_item = next((x for x in found_items if "twitter" in x["platform"].lower() and x["username"].lower() == gh_tw), None)
+        if gh_item and tw_item:
+            _add_ev(gh_item, "cross_link", f"GitHub API twitter_username links to @{gh_tw}", tw_item.get("final_url", ""), 3)
+            _add_ev(tw_item, "cross_link", f"Linked from GitHub API twitter_username", gh_item.get("final_url", ""), 3)
+
+    # 4. Finalize score -> confidence & verification_state
+    for item in found_items:
+        ev_list = evidence_map[id(item)]
+        total_weight = sum(int(e.get("weight", 1)) for e in ev_list)
+        item["evidence"] = ev_list
+        if total_weight == 0:
+            item["confidence"] = "LOW"
+            item["verification_state"] = "UNVERIFIED"
+        elif total_weight == 1:
+            item["confidence"] = "LOW"
+            item["verification_state"] = "CORROBORATED"
+        elif total_weight == 2:
+            item["confidence"] = "MEDIUM"
+            item["verification_state"] = "CORROBORATED"
+        else:
+            item["confidence"] = "HIGH"
+            item["verification_state"] = "CORROBORATED"
+
+    return username_recon
 
 
 def compute_correlations(report: dict) -> list[dict]:
@@ -1562,7 +2420,7 @@ def build_profile_dossiers(report: dict) -> list[dict]:
         return out
 
     for item in report.get("username_recon", []):
-        if item.get("status") not in ("FOUND", "UNVERIFIED"):
+        if item.get("status") != "FOUND":
             continue
         platform = item["platform"]
         seen_platforms.add(platform.lower())
@@ -1599,7 +2457,7 @@ def build_profile_dossiers(report: dict) -> list[dict]:
             posts_count = str(r.get("total_karma", posts_count))
             posts = r.get("recent_posts") or []
         elif p_low == "instagram":
-            ig = enrich.get("instagram_business_discovery") or enrich.get("instagram_apify") or {}
+            ig = enrich.get("instagram_business_discovery") or {}
             if ig:
                 display_name = ig.get("name") or ig.get("fullName") or display_name
                 bio = ig.get("biography") or bio
@@ -1711,15 +2569,49 @@ async def run_google_dorks(target: str, is_phone: bool, timeout: int, proxy: str
     return results
 
 
+def build_phone_manual_dorks(e164: str, intl: str, national: str) -> list[dict]:
+    """Generate Google dork queries in multiple formats as manual-review links (no scraping)."""
+    digits_national = re.sub(r"\D", "", national)
+    digits_e164 = re.sub(r"\D", "", e164)
+    queries = [
+        ("E.164 Exact", f'"{e164}"'),
+        ("International Format", f'"{intl}"'),
+        ("National Format", f'"{national}"'),
+        ("Digits Only", f'"{digits_national}"' if digits_national else f'"{digits_e164}"'),
+        ("Multi-Format Social & Paste", f'("{e164}" OR "{intl}" OR "{national}") (site:github.com OR site:linkedin.com OR site:x.com OR site:pastebin.com)'),
+    ]
+    out: list[dict] = []
+    seen_q: set[str] = set()
+    for label, q in queries:
+        if not q.strip() or q in seen_q:
+            continue
+        seen_q.add(q)
+        out.append({
+            "label": label,
+            "query": q,
+            "url": f"https://www.google.com/search?q={quote_plus(q)}",
+            "manual_review": True,
+        })
+    return out
+
+
 def run_phone_recon(raw_phone: str) -> dict:
     """Parse and inspect public numbering metadata for an E.164 phone number."""
     try:
         parsed = phonenumbers.parse(raw_phone, None)
-        if not phonenumbers.is_valid_number(parsed):
-            return {"error": "Invalid phone number. Include country code (e.g., +919876543210)."}
+        is_valid = phonenumbers.is_valid_number(parsed)
+        is_possible = phonenumbers.is_possible_number(parsed)
+        if not is_valid:
+            return {
+                "raw_input": raw_phone,
+                "valid": False,
+                "possible": is_possible,
+                "error": "Invalid phone number. Include country code (e.g., +919876543210).",
+            }
 
         e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
         intl = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+        national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
         line_type_code = phonenumbers.number_type(parsed)
 
         line_type_map = {
@@ -1728,53 +2620,204 @@ def run_phone_recon(raw_phone: str) -> dict:
             phonenumbers.PhoneNumberType.FIXED_LINE_OR_MOBILE: "Fixed Line or Mobile",
             phonenumbers.PhoneNumberType.VOIP: "VoIP",
             phonenumbers.PhoneNumberType.TOLL_FREE: "Toll-Free",
+            phonenumbers.PhoneNumberType.PREMIUM_RATE: "Premium Rate",
+            phonenumbers.PhoneNumberType.SHARED_COST: "Shared Cost",
+            phonenumbers.PhoneNumberType.PERSONAL_NUMBER: "Personal Number",
+            phonenumbers.PhoneNumberType.UAN: "UAN",
+            phonenumbers.PhoneNumberType.PAGER: "Pager",
+            phonenumbers.PhoneNumberType.VOICEMAIL: "Voicemail",
         }
 
         return {
             "raw_input": raw_phone,
             "e164": e164,
             "international": intl,
-            "valid": True,
-            "possible": phonenumbers.is_possible_number(parsed),
+            "national": national,
+            "valid": is_valid,
+            "possible": is_possible,
             "region": geocoder.description_for_number(parsed, "en") or "Unknown",
             "carrier": carrier.name_for_number(parsed, "en") or "Unknown / VoIP",
             "line_type": line_type_map.get(line_type_code, "Other / Unknown"),
             "timezones": list(pn_timezone.time_zones_for_number(parsed)),
+            "manual_review_dorks": build_phone_manual_dorks(e164, intl, national),
         }
     except phonenumbers.NumberParseException as exc:
         return {"error": str(exc)}
 
 
-def render_console_report(report: dict) -> None:
-    """Render reconnaissance results to the terminal using Rich tables."""
+def build_entity_graph(report: dict) -> dict:
+    """Build a structured entity graph (person -> accounts -> emails -> domains -> phone) with provenance."""
+    target_dict = report.get("target") or {}
+    now_ts = report.get("generated_at_utc") or datetime.now(dt_timezone.utc).isoformat()
+    names = list(target_dict.get("names") or [])
+    usernames = list(target_dict.get("known_usernames") or [])
+    person_label = ", ".join(names) if names else (", ".join(usernames) if usernames else "Target")
+
+    found_accounts = [r for r in report.get("username_recon", []) if r.get("status") == "FOUND"]
+    accounts_nodes = [
+        {
+            "platform": a.get("platform", ""),
+            "username": a.get("username", ""),
+            "confirmed": bool(a.get("confirmed", False)),
+            "source_url": a.get("final_url") or a.get("url") or "",
+            "timestamp_utc": a.get("checked_at_utc") or now_ts,
+            "confidence": a.get("confidence", "LOW"),
+            "verification_state": a.get("verification_state", "UNVERIFIED"),
+            "evidence": a.get("evidence") or [],
+        }
+        for a in found_accounts
+    ]
+
+    email_nodes: list[dict] = []
+    seen_emails: set[str] = set()
+    email_r = report.get("email_recon") or {}
+    if email_r.get("email"):
+        em = email_r["email"].lower()
+        seen_emails.add(em)
+        email_nodes.append({
+            "email": em,
+            "source_url": (email_r.get("gravatar_profile") or {}).get("profileUrl") or f"mailto:{em}",
+            "timestamp_utc": now_ts,
+            "confidence": "HIGH",
+            "evidence": [f"Direct email recon (provider: {email_r.get('mail_provider', 'Unknown')})"],
+        })
+    for em in target_dict.get("emails") or []:
+        low = em.lower()
+        if low not in seen_emails:
+            seen_emails.add(low)
+            email_nodes.append({
+                "email": low,
+                "source_url": f"mailto:{low}",
+                "timestamp_utc": now_ts,
+                "confidence": "MEDIUM",
+                "evidence": ["Extracted from confirmed target profile or GitHub commits"],
+            })
+
+    domain_nodes: list[dict] = []
+    seen_domains: set[str] = set()
+    dom_r = report.get("domain_recon") or {}
+    if dom_r.get("domain"):
+        d = dom_r["domain"].lower()
+        seen_domains.add(d)
+        domain_nodes.append({
+            "domain": d,
+            "source_url": f"https://{d}",
+            "timestamp_utc": now_ts,
+            "confidence": "HIGH",
+            "evidence": ["Direct domain recon (DNS/RDAP/crt.sh)"],
+        })
+    for d in target_dict.get("domains") or []:
+        low = d.lower()
+        if low not in seen_domains:
+            seen_domains.add(low)
+            domain_nodes.append({
+                "domain": low,
+                "source_url": f"https://{low}",
+                "timestamp_utc": now_ts,
+                "confidence": "MEDIUM",
+                "evidence": ["Extracted from confirmed target profile links/website"],
+            })
+
+    phone_nodes: list[dict] = []
+    ph = report.get("phone_recon") or {}
+    if ph.get("e164"):
+        phone_nodes.append({
+            "phone": ph["e164"],
+            "region": ph.get("region", "Unknown"),
+            "carrier": ph.get("carrier", "Unknown"),
+            "line_type": ph.get("line_type", "Unknown"),
+            "source_url": f"tel:{ph['e164']}",
+            "timestamp_utc": now_ts,
+            "confidence": "HIGH" if ph.get("valid") else "LOW",
+            "evidence": [f"libphonenumber metadata (valid={ph.get('valid')}, region={ph.get('region')})"],
+        })
+
+    edges: list[dict] = []
+    for acc in accounts_nodes:
+        edges.append({"from": person_label, "relation": "owns_account", "to": f"{acc['platform']}:@{acc['username']}"})
+    for em in email_nodes:
+        edges.append({"from": person_label, "relation": "associated_email", "to": em["email"]})
+    for dm in domain_nodes:
+        edges.append({"from": person_label, "relation": "associated_domain", "to": dm["domain"]})
+    for pn in phone_nodes:
+        edges.append({"from": person_label, "relation": "associated_phone", "to": pn["phone"]})
+
+    return {
+        "person": {
+            "label": person_label,
+            "names": names,
+            "known_usernames": usernames,
+        },
+        "accounts": accounts_nodes,
+        "emails": email_nodes,
+        "domains": domain_nodes,
+        "phones": phone_nodes,
+        "edges": edges,
+    }
+
+
+def render_console_report(report: dict, show_all: bool = False) -> None:
+    """Render reconnaissance results to the terminal using Rich tables (defaulting to FOUND only)."""
     user_results = report.get("username_recon", [])
     if user_results:
-        table = Table(title="Username Reconnaissance (Public Profiles)")
-        table.add_column("Handle", style="cyan")
-        table.add_column("Category", style="magenta")
-        table.add_column("Platform", style="bold")
-        table.add_column("Status")
-        table.add_column("URL")
-        for item in user_results:
-            status = item["status"]
-            style = "green" if status == "FOUND" else ("yellow" if status == "UNVERIFIED" else ("red" if status.startswith("ERROR") else "dim"))
-            meta = item.get("metadata") or {}
-            stats_parts = []
-            if meta.get("public_followers"):
-                stats_parts.append(
-                    f"Followers: {meta['public_followers']} | Following: {meta.get('public_following', '?')} | Posts: {meta.get('public_posts', '?')}"
+        found_rows = [r for r in user_results if r.get("status") == "FOUND"]
+        inconclusive_rows = [r for r in user_results if r.get("status") == "INCONCLUSIVE"]
+        failed_rows = [r for r in user_results if r.get("status") in ("NOT_FOUND", "ERROR")]
+
+        console.print(
+            f"[bold]Scan Summary:[/bold] [green]{len(found_rows)} FOUND[/green] | "
+            f"[yellow]{len(inconclusive_rows)} Needs manual review[/yellow] | "
+            f"[dim]{len(failed_rows)} Not found / Error[/dim]"
+        )
+
+        rows_to_show = list(found_rows)
+        if show_all:
+            rows_to_show.extend(failed_rows)
+
+        if rows_to_show:
+            table = Table(title="Username Reconnaissance (Confirmed Public Profiles)" if not show_all else "Username Reconnaissance (All Checks)")
+            table.add_column("Handle", style="cyan")
+            table.add_column("Category", style="magenta")
+            table.add_column("Platform", style="bold")
+            table.add_column("Status")
+            table.add_column("Confidence")
+            table.add_column("URL")
+            for item in rows_to_show:
+                status = item["status"]
+                style = "green" if status == "FOUND" else ("red" if status == "ERROR" else "dim")
+                conf = item.get("confidence", "LOW")
+                vstate = item.get("verification_state", "")
+                conf_label = "UNVERIFIED [LOW]" if (status == "FOUND" and vstate == "UNVERIFIED") else conf
+                meta = item.get("metadata") or {}
+                stats_parts = []
+                if meta.get("public_followers"):
+                    stats_parts.append(
+                        f"Followers: {meta['public_followers']} | Following: {meta.get('public_following', '?')} | Posts: {meta.get('public_posts', '?')}"
+                    )
+                elif meta.get("bio"):
+                    stats_parts.append(meta["bio"][:90])
+                ev_list = item.get("evidence") or []
+                if ev_list:
+                    stats_parts.append("Why: " + "; ".join(e["description"] for e in ev_list[:2]))
+                url_col = item["final_url"] + (f"\n[dim]{' | '.join(stats_parts)}[/dim]" if stats_parts else "")
+                table.add_row(
+                    item.get("username", ""),
+                    item.get("category", "General"),
+                    item["platform"],
+                    f"[{style}]{status}[/{style}]",
+                    conf_label,
+                    url_col,
                 )
-            elif meta.get("og:description"):
-                stats_parts.append(meta["og:description"][:90])
-            url_col = item["final_url"] + (f"\n[dim]{' | '.join(stats_parts)}[/dim]" if stats_parts else "")
-            table.add_row(
-                item.get("username", ""),
-                item.get("category", "General"),
-                item["platform"],
-                f"[{style}]{status}[/{style}]",
-                url_col,
+            console.print(table)
+        else:
+            console.print("[dim]No FOUND public profiles matched.[/dim]")
+
+        if inconclusive_rows:
+            console.print(
+                f"\n[yellow]Needs manual review ({len(inconclusive_rows)} INCONCLUSIVE — not counted as findings):[/yellow]"
             )
-        console.print(table)
+            for item in inconclusive_rows:
+                console.print(f"  • {item['platform']} (@{item['username']}): {item['final_url']} — [dim]{item.get('reason', 'Manual review')}[/dim]")
 
     enrich = report.get("public_enrichments", {})
     if enrich:
@@ -1829,7 +2872,12 @@ def render_console_report(report: dict) -> None:
         else:
             em_table.add_row("Email", email_r["email"])
             em_table.add_row("Mail Provider", email_r["mail_provider"])
+            em_table.add_row("Seed Usernames", ", ".join(email_r.get("generated_username_seeds", [])) or "None")
             em_table.add_row("Gravatar", json.dumps(email_r.get("gravatar_profile")) if email_r.get("gravatar_profile") else "No public Gravatar profile")
+            pgp = email_r.get("pgp_keys") or []
+            em_table.add_row("PGP Keyservers", ", ".join(f"{k.get('source')}:{k.get('key_id')}" for k in pgp) or "None found")
+            ghm = email_r.get("github_matches") or []
+            em_table.add_row("GitHub Email Matches", ", ".join(f"{m.get('login')} ({m.get('kind')})" for m in ghm) or "None found")
             if email_r.get("hibp_breaches") is not None:
                 em_table.add_row("HIBP Breaches", ", ".join(email_r["hibp_breaches"]) or "None")
         console.print(em_table)
@@ -1882,17 +2930,52 @@ def render_console_report(report: dict) -> None:
         if "error" in phone:
             phone_table.add_row("Error", f"[red]{phone['error']}[/red]")
         else:
-            for k in ("e164", "international", "region", "carrier", "line_type"):
-                phone_table.add_row(k, str(phone[k]))
-            phone_table.add_row("timezones", ", ".join(phone["timezones"]))
+            for k in ("e164", "international", "national", "valid", "possible", "region", "carrier", "line_type"):
+                phone_table.add_row(k, str(phone.get(k, "")))
+            phone_table.add_row("timezones", ", ".join(phone.get("timezones", [])))
+            for d in phone.get("manual_review_dorks", []):
+                phone_table.add_row(f"Manual Dork ({d['label']})", f"{d['query']}\n[dim]{d['url']}[/dim]")
         console.print(phone_table)
+
+    graph = report.get("entity_graph") or build_entity_graph(report)
+    person_label = (graph.get("person") or {}).get("label") or "Target"
+    tree = Tree(f"[bold cyan]Entity Graph: {person_label}[/bold cyan]")
+    acc_branch = tree.add(f"[green]Accounts ({len(graph.get('accounts', []))})[/green]")
+    for a in graph.get("accounts", []):
+        tag = "CONFIRMED" if a.get("confirmed") else a.get("confidence", "LOW")
+        acc_branch.add(f"{a['platform']} (@{a['username']}) [{tag}] — {a['source_url']}")
+    em_branch = tree.add(f"[cyan]Emails ({len(graph.get('emails', []))})[/cyan]")
+    for em in graph.get("emails", []):
+        em_branch.add(f"{em['email']} [{em['confidence']}]")
+    dom_branch = tree.add(f"[magenta]Domains ({len(graph.get('domains', []))})[/magenta]")
+    for dm in graph.get("domains", []):
+        dom_branch.add(f"{dm['domain']} [{dm['confidence']}]")
+    ph_branch = tree.add(f"[yellow]Phone ({len(graph.get('phones', []))})[/yellow]")
+    for pn in graph.get("phones", []):
+        ph_branch.add(f"{pn['phone']} ({pn['region']}, {pn['carrier']}, {pn['line_type']})")
+    console.print(tree)
+
+    timeline = report.get("timeline") or []
+    if timeline:
+        t_table = Table(title="Scan Timeline")
+        t_table.add_column("Timestamp (UTC)", style="dim")
+        t_table.add_column("Stage", style="cyan")
+        t_table.add_column("Detail")
+        for ev in timeline:
+            t_table.add_row(ev.get("timestamp_utc", ""), ev.get("stage", ""), ev.get("detail", ""))
+        console.print(t_table)
 
 
 def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, str]:
-    """Write JSON and HTML reports to the output directory."""
+    """Write JSON and HTML reports to the output directory with provenance, entity graph, timeline, scope & disclaimer."""
     os.makedirs(out_dir, exist_ok=True)
     ts = datetime.now(dt_timezone.utc).strftime("%Y%m%d_%H%M%S")
     safe = "".join(c if c.isalnum() else "_" for c in target_label).strip("_") or "target"
+
+    if "entity_graph" not in report or not report["entity_graph"]:
+        report["entity_graph"] = build_entity_graph(report)
+    if "disclaimer" not in report:
+        report["disclaimer"] = DISCLAIMER_TEXT
 
     json_path = os.path.join(out_dir, f"osint_{safe}_{ts}.json")
     html_path = os.path.join(out_dir, f"osint_{safe}_{ts}.html")
@@ -1901,22 +2984,68 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
         json.dump(report, f, indent=2)
 
     esc = html.escape
-    user_rows = []
-    for item in report.get("username_recon", []):
-        status_cls = "found" if item["status"] == "FOUND" else "muted"
-        meta_str = ""
-        if item.get("metadata"):
-            parts = [f"<strong>{esc(k)}:</strong> {esc(str(v))}" for k, v in item["metadata"].items()]
-            meta_str = "<br><small>" + " | ".join(parts) + "</small>"
-        user_rows.append(
-            f"<tr>"
-            f"<td>{esc(item.get('username', ''))}</td>"
-            f"<td>{esc(item.get('category', ''))}</td>"
-            f"<td>{esc(item['platform'])}</td>"
-            f"<td class='{status_cls}'>{esc(item['status'])}</td>"
-            f"<td><a href='{esc(item['final_url'])}' target='_blank' rel='noopener'>{esc(item['final_url'])}</a>{meta_str}</td>"
-            f"</tr>"
-        )
+    found_items = [r for r in report.get("username_recon", []) if r.get("status") == "FOUND"]
+    inconclusive_items = [r for r in report.get("username_recon", []) if r.get("status") == "INCONCLUSIVE"]
+    failed_items = [r for r in report.get("username_recon", []) if r.get("status") in ("NOT_FOUND", "ERROR")]
+
+    def _build_rows(items: list[dict]) -> str:
+        rows = []
+        for item in items:
+            status = item.get("status", "")
+            status_cls = "found" if status == "FOUND" else ("warn" if status == "INCONCLUSIVE" else "muted")
+            conf = item.get("confidence", "LOW")
+            vstate = item.get("verification_state", "")
+            conf_label = "UNVERIFIED [LOW]" if (status == "FOUND" and vstate == "UNVERIFIED") else conf
+            ev_list = item.get("evidence") or []
+            ev_html = "<br>".join(
+                f"• {esc(e.get('description', ''))} (<a href='{esc(e.get('source_url', ''))}' target='_blank' rel='noopener'>source</a>, {esc(e.get('timestamp_utc', ''))})"
+                for e in ev_list
+            ) or esc(item.get("reason") or "No corroborating evidence")
+            src_url = item.get("final_url") or item.get("url") or ""
+            checked_at = item.get("checked_at_utc") or report.get("generated_at_utc", "")
+            rows.append(
+                f"<tr>"
+                f"<td>{esc(item.get('username', ''))} <small class='muted'>({esc(item.get('seed_source', 'seed'))}, d{item.get('depth', 0)})</small></td>"
+                f"<td>{esc(item.get('platform', ''))}</td>"
+                f"<td class='{status_cls}'>{esc(status)}</td>"
+                f"<td>{esc(conf_label)}</td>"
+                f"<td><a href='{esc(src_url)}' target='_blank' rel='noopener'>{esc(src_url)}</a></td>"
+                f"<td><small>{esc(checked_at)}</small></td>"
+                f"<td><small>{ev_html}</small></td>"
+                f"</tr>"
+            )
+        return "".join(rows)
+
+    found_rows_html = _build_rows(found_items)
+    inconclusive_rows_html = _build_rows(inconclusive_items)
+    failed_rows_html = _build_rows(failed_items)
+
+    graph = report.get("entity_graph") or {}
+    graph_html = (
+        f"<p><strong>Person:</strong> {esc((graph.get('person') or {}).get('label', target_label))}</p>"
+        f"<ul>"
+        f"<li><strong>Accounts ({len(graph.get('accounts', []))}):</strong> "
+        + (", ".join(f"{esc(a['platform'])} (@{esc(a['username'])}, {esc(a['confidence'])})" for a in graph.get("accounts", [])) or "None")
+        + "</li>"
+        f"<li><strong>Emails ({len(graph.get('emails', []))}):</strong> "
+        + (", ".join(esc(e["email"]) for e in graph.get("emails", [])) or "None")
+        + "</li>"
+        f"<li><strong>Domains ({len(graph.get('domains', []))}):</strong> "
+        + (", ".join(esc(d["domain"]) for d in graph.get("domains", [])) or "None")
+        + "</li>"
+        f"<li><strong>Phones ({len(graph.get('phones', []))}):</strong> "
+        + (", ".join(f"{esc(p['phone'])} ({esc(p['region'])})" for p in graph.get("phones", [])) or "None")
+        + "</li>"
+        f"</ul>"
+    )
+
+    timeline_rows = "".join(
+        f"<tr><td><small>{esc(ev.get('timestamp_utc', ''))}</small></td><td>{esc(ev.get('stage', ''))}</td><td>{esc(ev.get('detail', ''))}</td></tr>"
+        for ev in report.get("timeline", [])
+    )
+
+    scope = report.get("scan_scope") or {}
+    scope_html = ", ".join(f"<strong>{esc(k)}:</strong> {esc(str(v))}" for k, v in scope.items() if v not in ("", None)) or esc(target_label)
 
     enrich_json = esc(json.dumps(report.get("public_enrichments", {}), indent=2))
     domain_json = esc(json.dumps(report.get("domain_recon") or {}, indent=2))
@@ -1933,15 +3062,21 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
     elif "error" in phone:
         phone_block = f"<p class='err'>{esc(phone['error'])}</p>"
     else:
+        dork_links = "".join(
+            f"<li><a href='{esc(d['url'])}' target='_blank' rel='noopener'>{esc(d['label'])}</a>: <code>{esc(d['query'])}</code></li>"
+            for d in phone.get("manual_review_dorks", [])
+        )
         phone_block = (
             "<ul>"
-            f"<li><strong>E.164:</strong> {esc(phone['e164'])}</li>"
-            f"<li><strong>International:</strong> {esc(phone['international'])}</li>"
-            f"<li><strong>Region:</strong> {esc(phone['region'])}</li>"
-            f"<li><strong>Carrier:</strong> {esc(phone['carrier'])}</li>"
-            f"<li><strong>Line Type:</strong> {esc(phone['line_type'])}</li>"
-            f"<li><strong>Timezones:</strong> {esc(', '.join(phone['timezones']))}</li>"
+            f"<li><strong>E.164:</strong> {esc(phone.get('e164', ''))}</li>"
+            f"<li><strong>International:</strong> {esc(phone.get('international', ''))}</li>"
+            f"<li><strong>Valid / Possible:</strong> {esc(str(phone.get('valid')))} / {esc(str(phone.get('possible')))}</li>"
+            f"<li><strong>Region:</strong> {esc(phone.get('region', ''))}</li>"
+            f"<li><strong>Carrier:</strong> {esc(phone.get('carrier', ''))}</li>"
+            f"<li><strong>Line Type:</strong> {esc(phone.get('line_type', ''))}</li>"
+            f"<li><strong>Timezones:</strong> {esc(', '.join(phone.get('timezones', [])))}</li>"
             "</ul>"
+            + (f"<h3>Manual Review Dorks</h3><ul>{dork_links}</ul>" if dork_links else "")
         )
 
     html_doc = f"""<!DOCTYPE html>
@@ -1951,7 +3086,7 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
   <title>OSINT Report - {esc(target_label)}</title>
   <style>
     body {{ font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; margin: 0; padding: 2rem; }}
-    h1, h2 {{ color: #38bdf8; margin-top: 0; }}
+    h1, h2, h3 {{ color: #38bdf8; margin-top: 0; }}
     section {{ background: #111827; border: 1px solid #1f2937; border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem; }}
     table {{ width: 100%; border-collapse: collapse; }}
     th, td {{ padding: 0.65rem 0.75rem; border-bottom: 1px solid #1f2937; text-align: left; vertical-align: top; }}
@@ -1959,19 +3094,58 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
     a {{ color: #7dd3fc; text-decoration: none; }}
     pre {{ background: #0f172a; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }}
     .found {{ color: #4ade80; font-weight: 700; }}
+    .warn {{ color: #facc15; font-weight: 700; }}
     .muted {{ color: #94a3b8; }}
     .err {{ color: #f87171; }}
+    .banner {{ border-left: 4px solid #38bdf8; background: #0f172a; padding: 0.9rem 1rem; border-radius: 6px; margin-bottom: 1.25rem; }}
   </style>
 </head>
 <body>
   <h1>OSINT Report: {esc(target_label)}</h1>
   <p class="muted">Generated (UTC): {esc(report['generated_at_utc'])}</p>
+  <div class="banner">
+    <div><strong>Disclaimer:</strong> {esc(report.get('disclaimer', DISCLAIMER_TEXT))}</div>
+    <div style="margin-top: 0.4rem;"><strong>Scan Scope:</strong> {scope_html}</div>
+  </div>
 
   <section>
-    <h2>Username Reconnaissance</h2>
+    <h2>Entity Graph (Person &rarr; Accounts &rarr; Emails &rarr; Domains &rarr; Phone)</h2>
+    {graph_html}
+  </section>
+
+  <section>
+    <h2>Found Profiles ({len(found_items)})</h2>
     <table>
-      <thead><tr><th>Handle</th><th>Category</th><th>Platform</th><th>Status</th><th>Resolved URL &amp; Metadata</th></tr></thead>
-      <tbody>{''.join(user_rows) or '<tr><td colspan="5" class="muted">No username reconnaissance run.</td></tr>'}</tbody>
+      <thead><tr><th>Handle</th><th>Platform</th><th>Status</th><th>Confidence</th><th>Source URL</th><th>Timestamp</th><th>Evidence / Reason</th></tr></thead>
+      <tbody>{found_rows_html or '<tr><td colspan="7" class="muted">No FOUND profiles.</td></tr>'}</tbody>
+    </table>
+  </section>
+
+  <section>
+    <details>
+      <summary><strong>Needs Manual Review ({len(inconclusive_items)} INCONCLUSIVE — not counted as findings)</strong></summary>
+      <table style="margin-top:0.75rem;">
+        <thead><tr><th>Handle</th><th>Platform</th><th>Status</th><th>Confidence</th><th>Source URL</th><th>Timestamp</th><th>Reason</th></tr></thead>
+        <tbody>{inconclusive_rows_html or '<tr><td colspan="7" class="muted">None.</td></tr>'}</tbody>
+      </table>
+    </details>
+  </section>
+
+  <section>
+    <details>
+      <summary><strong>Not Found / Errors ({len(failed_items)})</strong></summary>
+      <table style="margin-top:0.75rem;">
+        <thead><tr><th>Handle</th><th>Platform</th><th>Status</th><th>Confidence</th><th>Source URL</th><th>Timestamp</th><th>Reason</th></tr></thead>
+        <tbody>{failed_rows_html or '<tr><td colspan="7" class="muted">None.</td></tr>'}</tbody>
+      </table>
+    </details>
+  </section>
+
+  <section>
+    <h2>Scan Timeline</h2>
+    <table>
+      <thead><tr><th>Timestamp (UTC)</th><th>Stage</th><th>Detail</th></tr></thead>
+      <tbody>{timeline_rows or '<tr><td colspan="3" class="muted">No timeline events recorded.</td></tr>'}</tbody>
     </table>
   </section>
 
@@ -2010,19 +3184,328 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--proxy", default=None, help="Optional HTTP/SOCKS proxy URL (e.g., http://127.0.0.1:8080)")
     parser.add_argument("--hibp-key", default="", help="Optional Have I Been Pwned API key for email breach check")
     parser.add_argument("--permutations", action="store_true", help="Also check common handle variations")
+    parser.add_argument("--yes-all", action="store_true", help="Non-interactive mode: auto-confirm all FOUND candidate profiles")
+    parser.add_argument("--show-all", action="store_true", help="Also print NOT_FOUND and ERROR checks in console output")
     parser.add_argument("--no-meta", action="store_true", help="Skip HTML metadata and public link extraction")
     parser.add_argument("--no-dorks", action="store_true", help="Skip Google Custom Search API dorks")
     parser.add_argument("--no-export", action="store_true", help="Do not write JSON/HTML report files")
     return parser.parse_args()
 
 
+def candidate_key(item: dict) -> str:
+    return f"{item.get('platform', '').strip().lower()}|{item.get('username', '').strip().lower()}|{item.get('final_url', '').strip().lower()}"
+
+
+@dataclass
+class Target:
+    """Confirmed target intelligence collected from user-verified profiles and seeds."""
+
+    confirmed_profiles: list[dict] = field(default_factory=list)
+    rejected_keys: list[str] = field(default_factory=list)
+    known_usernames: list[str] = field(default_factory=list)
+    emails: list[str] = field(default_factory=list)
+    domains: list[str] = field(default_factory=list)
+    names: list[str] = field(default_factory=list)
+    avatar_hashes: list[str] = field(default_factory=list)
+    phones: list[str] = field(default_factory=list)
+
+    def _add_unique(self, target_list: list[str], value: str | None, lower: bool = False) -> None:
+        if not value:
+            return
+        cleaned = value.strip()
+        if not cleaned:
+            return
+        norm = cleaned.lower() if lower else cleaned
+        existing = {x.lower() for x in target_list}
+        if norm.lower() not in existing:
+            target_list.append(norm)
+
+    def add_confirmed_profile(self, item: dict) -> None:
+        key = candidate_key(item)
+        if any(candidate_key(p) == key for p in self.confirmed_profiles):
+            return
+        item_copy = dict(item)
+        item_copy["confirmed"] = True
+        self.confirmed_profiles.append(item_copy)
+        self._add_unique(self.known_usernames, item.get("username"), lower=True)
+
+        meta = item.get("metadata") or {}
+        self._add_unique(self.names, meta.get("display_name") or meta.get("ld_name"))
+        self._add_unique(self.avatar_hashes, meta.get("avatar_ahash"), lower=True)
+
+        for field_name in ("public_mailto", "bio", "ld_description", "external_website", "public_links", "ld_sameAs"):
+            val = meta.get(field_name) or ""
+            for em in EMAIL_RE.findall(val):
+                self._add_unique(self.emails, em, lower=True)
+            for raw_url in URL_RE.findall(val):
+                try:
+                    host = urlparse(raw_url).netloc.lower().removeprefix("www.")
+                    if host and "." in host:
+                        self._add_unique(self.domains, host, lower=True)
+                except Exception:
+                    pass
+
+    def reject_profile(self, item: dict) -> None:
+        key = candidate_key(item)
+        if key not in self.rejected_keys:
+            self.rejected_keys.append(key)
+
+    def to_dict(self) -> dict:
+        return {
+            "confirmed_profiles": [
+                {
+                    "platform": p.get("platform"),
+                    "username": p.get("username"),
+                    "url": p.get("final_url"),
+                    "display_name": (p.get("metadata") or {}).get("display_name") or p.get("username"),
+                    "avatar_ahash": (p.get("metadata") or {}).get("avatar_ahash"),
+                    "confidence": p.get("confidence"),
+                    "seed_source": p.get("seed_source", "seed"),
+                    "depth": p.get("depth", 0),
+                }
+                for p in self.confirmed_profiles
+            ],
+            "rejected_keys": list(self.rejected_keys),
+            "known_usernames": list(self.known_usernames),
+            "emails": list(self.emails),
+            "domains": list(self.domains),
+            "names": list(self.names),
+            "avatar_hashes": list(self.avatar_hashes),
+            "phones": list(self.phones),
+        }
+
+
+def prompt_candidate_selection(
+    found_items: list[dict],
+    target: Target,
+    yes_all: bool = False,
+    input_fn=input,
+) -> list[dict]:
+    """Interactively confirm which FOUND profiles belong to the target (or auto-confirm with --yes-all)."""
+    if not found_items:
+        return []
+
+    if yes_all:
+        for item in found_items:
+            target.add_confirmed_profile(item)
+        console.print(f"[green]Auto-confirmed {len(found_items)} FOUND candidate profile(s) (--yes-all).[/green]")
+        return list(found_items)
+
+    cand_table = Table(title="Candidate Profiles Found — Confirm Target Ownership")
+    cand_table.add_column("#", style="cyan", justify="right")
+    cand_table.add_column("Platform", style="bold")
+    cand_table.add_column("Handle", style="cyan")
+    cand_table.add_column("Display Name")
+    cand_table.add_column("Bio Snippet")
+    cand_table.add_column("URL")
+    for idx, item in enumerate(found_items, start=1):
+        meta = item.get("metadata") or {}
+        dname = meta.get("display_name") or meta.get("ld_name") or item.get("username", "")
+        bio = (meta.get("bio") or meta.get("ld_description") or "").replace("\n", " ")[:70]
+        cand_table.add_row(str(idx), item["platform"], f"@{item['username']}", dname, bio, item["final_url"])
+    console.print(cand_table)
+
+    try:
+        raw = input_fn("Select target profile numbers (e.g. 1,3 or 'all' or 'none') [all]: ").strip().lower()
+    except EOFError:
+        raw = "none"
+
+    confirmed: list[dict] = []
+    if raw in ("", "all", "a", "y", "yes"):
+        for item in found_items:
+            target.add_confirmed_profile(item)
+            confirmed.append(item)
+        return confirmed
+
+    if raw in ("none", "n", "0"):
+        for item in found_items:
+            target.reject_profile(item)
+        return []
+
+    chosen_indices: set[int] = set()
+    for part in raw.replace(";", ",").split(","):
+        tok = part.strip()
+        if tok.isdigit():
+            val = int(tok)
+            if 1 <= val <= len(found_items):
+                chosen_indices.add(val)
+
+    for idx, item in enumerate(found_items, start=1):
+        if idx in chosen_indices:
+            target.add_confirmed_profile(item)
+            confirmed.append(item)
+        else:
+            target.reject_profile(item)
+    return confirmed
+
+
+async def run_pivot_recon_pipeline(
+    target: Target,
+    initial_seeds: list[tuple[str, str]],
+    sites: dict,
+    concurrency: int,
+    timeout: int,
+    extract_meta: bool,
+    proxy: str | None = None,
+    yes_all: bool = False,
+    max_depth: int = MAX_PIVOT_DEPTH,
+    include_variants: bool = False,
+    interactive_prompt: bool = True,
+) -> tuple[list[dict], dict, list[dict]]:
+    """Run depth-limited reconnaissance with visited-set deduplication and candidate confirmation."""
+    all_results: list[dict] = []
+    combined_enrichments: dict = {}
+    timeline: list[dict] = []
+    visited_handles: set[str] = set()
+    visited_checks: set[tuple[str, str]] = set()  # (platform_lower, handle_lower)
+    enriched_handles: set[str] = set()
+
+    def _record_event(stage: str, detail: str) -> None:
+        timeline.append({
+            "timestamp_utc": datetime.now(dt_timezone.utc).isoformat(),
+            "stage": stage,
+            "detail": detail,
+        })
+
+    pending_seeds: list[tuple[str, str]] = []
+    for h, src in initial_seeds:
+        low = h.strip().lower()
+        if low and low not in visited_handles:
+            visited_handles.add(low)
+            pending_seeds.append((h.strip(), src))
+
+    for depth in range(0, max_depth + 1):
+        if not pending_seeds:
+            break
+
+        handles_this_round = [h for h, _ in pending_seeds]
+        seed_sources = {h.lower(): src for h, src in pending_seeds}
+        _record_event(f"depth_{depth}_scan_start", f"Scanning {len(handles_this_round)} handle(s) across {len(sites)} platform(s) at depth {depth}")
+
+        # Filter out (platform, handle) pairs already checked
+        filtered_handles = [
+            h for h in handles_this_round
+            if any((p.lower(), h.lower()) not in visited_checks for p in sites)
+        ]
+        if not filtered_handles:
+            break
+
+        round_results = await run_username_recon(
+            usernames=filtered_handles,
+            sites=sites,
+            concurrency=concurrency,
+            timeout=timeout,
+            extract_meta=extract_meta,
+            proxy=proxy,
+            seed_sources=seed_sources,
+            depth=depth,
+        )
+        for item in round_results:
+            visited_checks.add((item["platform"].lower(), item["username"].lower()))
+        all_results.extend(round_results)
+
+        found_candidates = [r for r in round_results if r.get("status") == "FOUND"]
+        _record_event(f"depth_{depth}_scan_done", f"Found {len(found_candidates)} candidate profile(s) at depth {depth}")
+
+        if not found_candidates:
+            break
+
+        if interactive_prompt:
+            confirmed = prompt_candidate_selection(found_candidates, target, yes_all=yes_all)
+        else:
+            confirmed = list(found_candidates) if yes_all else []
+            for item in confirmed:
+                target.add_confirmed_profile(item)
+
+        confirmed_keys = {candidate_key(c) for c in confirmed}
+        for item in round_results:
+            if item.get("status") == "FOUND":
+                item["confirmed"] = candidate_key(item) in confirmed_keys
+
+        _record_event(f"depth_{depth}_confirm", f"Confirmed {len(confirmed)} target profile(s) at depth {depth}")
+        if not confirmed:
+            break
+
+        # Enrich confirmed handles (GitHub profile + commit emails, Keybase, Reddit, Bluesky, Dev.to)
+        for prof in confirmed:
+            h_low = prof["username"].strip().lower()
+            if h_low not in enriched_handles:
+                enriched_handles.add(h_low)
+                en = await fetch_public_enrichments(prof["username"], timeout, proxy=proxy)
+                for k, v in en.items():
+                    if k not in combined_enrichments:
+                        combined_enrichments[k] = v
+                    elif isinstance(combined_enrichments[k], dict) and isinstance(v, dict):
+                        # Keep list of per-handle enrichments under by_handle while preserving top-level primary
+                        combined_enrichments.setdefault("_by_handle", {}).setdefault(h_low, {})[k] = v
+                _record_event(f"depth_{depth}_enrich", f"Enriched public APIs for @{prof['username']}: {', '.join(en.keys()) or 'none'}")
+
+        if depth >= max_depth:
+            break
+
+        # Extract pivot seeds ONLY from confirmed profiles
+        pivot = extract_pivot_seeds_from_profiles(confirmed, combined_enrichments)
+        for em in pivot["emails"]:
+            target._add_unique(target.emails, em, lower=True)
+        for dom in pivot["domains"]:
+            target._add_unique(target.domains, dom, lower=True)
+        for nm in pivot["names"]:
+            target._add_unique(target.names, nm)
+
+        next_candidates = generate_candidate_seeds(
+            usernames=pivot["usernames"],
+            emails=pivot["emails"],
+            names=pivot["names"],
+            include_variants=include_variants,
+            primary_source="pivoted",
+            max_generated=8,
+        )
+        pending_seeds = []
+        for h, src in next_candidates:
+            low = h.lower()
+            if low not in visited_handles:
+                visited_handles.add(low)
+                pending_seeds.append((h, src))
+
+        if pending_seeds:
+            _record_event(
+                f"depth_{depth + 1}_pivot_queued",
+                f"Queued {len(pending_seeds)} unseen pivot/generated seed(s) for depth {depth + 1}",
+            )
+
+    return all_results, combined_enrichments, timeline
+
+
 async def async_main(args: argparse.Namespace) -> None:
+    console.print(Panel.fit(DISCLAIMER_TEXT, title="SocialOSINT — Authorised Public Recon", border_style="cyan"))
     if not any([args.username, args.phone, args.domain, args.email, args.ip, args.image]):
         console.print("[red]Provide at least one target (-u, -p, -d, -e, -i, or --image). Use --help for options.[/red]")
         return
 
+    target = Target()
+    if args.username:
+        target._add_unique(target.known_usernames, args.username, lower=True)
+    if args.email:
+        target._add_unique(target.emails, args.email, lower=True)
+    if args.domain:
+        target._add_unique(target.domains, args.domain, lower=True)
+    if args.phone:
+        target._add_unique(target.phones, args.phone, lower=False)
+
     report: dict = {
         "generated_at_utc": datetime.now(dt_timezone.utc).isoformat(),
+        "disclaimer": DISCLAIMER_TEXT,
+        "scan_scope": {
+            "username": args.username or "",
+            "email": args.email or "",
+            "domain": args.domain or "",
+            "phone": args.phone or "",
+            "ip": args.ip or "",
+            "category": args.category or "All",
+            "max_pivot_depth": MAX_PIVOT_DEPTH,
+        },
+        "target": target.to_dict(),
+        "timeline": [],
         "username_recon": [],
         "public_enrichments": {},
         "profile_dossiers": [],
@@ -2038,40 +3521,63 @@ async def async_main(args: argparse.Namespace) -> None:
 
     target_parts = []
 
-    if args.username:
-        target_parts.append(args.username)
-        sites = load_sites(args.sites, args.category)
-        handles = generate_username_variants(args.username) if args.permutations else [args.username]
-        console.print(f"[cyan]Running public username recon across {len(sites)} platforms ({len(handles)} handle(s))...[/cyan]")
-        report["username_recon"] = await run_username_recon(
-            usernames=handles,
-            sites=sites,
-            concurrency=args.concurrency,
-            timeout=args.timeout,
-            extract_meta=not args.no_meta,
-            proxy=args.proxy,
-        )
-        report["public_enrichments"] = await fetch_public_enrichments(args.username, args.timeout, proxy=args.proxy)
-        report["profile_dossiers"] = build_profile_dossiers(report)
-        report["network_signals"] = extract_network_signals(report)
-        report["correlations"] = compute_correlations(report)
-        if not args.no_dorks:
-            report["google_dorks"].extend(await run_google_dorks(args.username, is_phone=False, timeout=args.timeout, proxy=args.proxy))
-
     if args.domain:
         target_parts.append(args.domain)
         console.print(f"[cyan]Running public domain recon for {args.domain}...[/cyan]")
         report["domain_recon"] = await run_domain_recon(args.domain, args.timeout, proxy=args.proxy)
+        report["timeline"].append({"timestamp_utc": datetime.now(dt_timezone.utc).isoformat(), "stage": "domain_recon", "detail": f"Domain recon for {args.domain}"})
 
     if args.email:
         target_parts.append(args.email)
         console.print(f"[cyan]Running public email recon for {args.email}...[/cyan]")
         report["email_recon"] = await run_email_recon(args.email, args.timeout, hibp_key=args.hibp_key, proxy=args.proxy)
+        report["timeline"].append({"timestamp_utc": datetime.now(dt_timezone.utc).isoformat(), "stage": "email_recon", "detail": f"Email recon for {args.email}"})
+
+    if args.username or args.email:
+        sites = load_sites(args.sites, args.category)
+        seed_usernames = [args.username] if args.username else []
+        seed_emails = [args.email] if args.email else []
+        initial_seeds = generate_candidate_seeds(
+            usernames=seed_usernames,
+            emails=seed_emails,
+            names=[],
+            include_variants=args.permutations,
+            primary_source="seed",
+        )
+        if args.username:
+            target_parts.append(args.username)
+        if initial_seeds:
+            console.print(
+                f"[cyan]Running public username recon across {len(sites)} platforms ({len(initial_seeds)} seed(s), max pivot depth {MAX_PIVOT_DEPTH})...[/cyan]"
+            )
+            results, enrichments, pivot_timeline = await run_pivot_recon_pipeline(
+                target=target,
+                initial_seeds=initial_seeds,
+                sites=sites,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                extract_meta=not args.no_meta,
+                proxy=args.proxy,
+                yes_all=args.yes_all,
+                max_depth=MAX_PIVOT_DEPTH,
+                include_variants=args.permutations,
+                interactive_prompt=True,
+            )
+            report["username_recon"] = score_findings_with_evidence(results, enrichments)
+            report["public_enrichments"] = enrichments
+            report["timeline"].extend(pivot_timeline)
+            report["target"] = target.to_dict()
+            report["profile_dossiers"] = build_profile_dossiers(report)
+            report["network_signals"] = extract_network_signals(report)
+            report["correlations"] = compute_correlations(report)
+            if args.username and not args.no_dorks:
+                report["google_dorks"].extend(await run_google_dorks(args.username, is_phone=False, timeout=args.timeout, proxy=args.proxy))
 
     if args.ip:
         target_parts.append(args.ip)
         console.print(f"[cyan]Running public IP geolocation & ASN recon for {args.ip}...[/cyan]")
         report["ip_recon"] = await run_ip_recon(args.ip, args.timeout, proxy=args.proxy)
+        report["timeline"].append({"timestamp_utc": datetime.now(dt_timezone.utc).isoformat(), "stage": "ip_recon", "detail": f"IP recon for {args.ip}"})
 
     if args.image:
         target_parts.append(os.path.basename(args.image))
@@ -2082,6 +3588,7 @@ async def async_main(args: argparse.Namespace) -> None:
             if loc:
                 exif_data["estimated_location"] = loc
         report["image_exif"] = exif_data
+        report["timeline"].append({"timestamp_utc": datetime.now(dt_timezone.utc).isoformat(), "stage": "image_exif", "detail": f"EXIF inspected for {os.path.basename(args.image)}"})
 
     if args.phone:
         target_parts.append(args.phone)
@@ -2089,8 +3596,16 @@ async def async_main(args: argparse.Namespace) -> None:
         report["phone_recon"] = run_phone_recon(args.phone)
         if not args.no_dorks:
             report["google_dorks"].extend(await run_google_dorks(args.phone, is_phone=True, timeout=args.timeout, proxy=args.proxy))
+        report["timeline"].append({"timestamp_utc": datetime.now(dt_timezone.utc).isoformat(), "stage": "phone_recon", "detail": f"Phone metadata for {args.phone}"})
 
-    render_console_report(report)
+    report["timeline"].append({
+        "timestamp_utc": datetime.now(dt_timezone.utc).isoformat(),
+        "stage": "scan_complete",
+        "detail": f"Completed recon ({len([r for r in report['username_recon'] if r.get('status') == 'FOUND'])} FOUND)",
+    })
+    report["entity_graph"] = build_entity_graph(report)
+
+    render_console_report(report, show_all=args.show_all)
 
     if not args.no_export:
         target_label = "_".join(target_parts)

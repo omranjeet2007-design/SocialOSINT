@@ -55,7 +55,7 @@ jobs:
         run: |
           gradle assembleRelease --no-daemon \
             -PversionCode=${{ github.run_number }} \
-            -PversionName=1.0.${{ github.run_number }} \
+            -PversionName=2.0.${{ github.run_number }} \
             -PreleaseStorePassword="$KEYSTORE_PASSWORD" \
             -PreleaseKeyAlias="$KEY_ALIAS" \
             -PreleaseKeyPassword="$KEY_PASSWORD"
@@ -68,7 +68,7 @@ jobs:
         run: |
           gradle assembleDebug --no-daemon \
             -PversionCode=${{ github.run_number }} \
-            -PversionName=1.0.${{ github.run_number }}
+            -PversionName=2.0.${{ github.run_number }}
           mkdir -p app/build/outputs/apk
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/social-osint.apk
 
@@ -78,7 +78,7 @@ jobs:
           cat <<EOF > android-app/app/build/outputs/apk/version.json
           {
             "versionCode": ${{ github.run_number }},
-            "versionName": "1.0.${{ github.run_number }}",
+            "versionName": "2.0.${{ github.run_number }}",
             "commit": "${{ github.sha }}",
             "signed": ${{ steps.keystore.outputs.signed == 'true' && 'true' || 'false' }},
             "apkName": "social-osint.apk"
@@ -95,8 +95,8 @@ jobs:
         if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Social OSINT v1.0.${{ github.run_number }}
+          tag_name: v2.0.${{ github.run_number }}
+          name: Social OSINT v2.0.${{ github.run_number }}
           body: "Automated build from commit ${{ github.sha }} (build #${{ github.run_number }}, signed=${{ steps.keystore.outputs.signed }})"
           generate_release_notes: true
           make_latest: true

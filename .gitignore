@@ -7,6 +7,7 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+.pytest_cache/
 
 # Android / Gradle
 android-app/.gradle/

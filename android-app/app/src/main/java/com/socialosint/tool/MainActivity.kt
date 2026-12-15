@@ -31,15 +31,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -63,6 +68,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -85,6 +91,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -152,10 +159,24 @@ fun OsintScreen() {
     var updateError by remember { mutableStateOf<String?>(null) }
     var updateStatusNote by remember { mutableStateOf<String?>(null) }
     var isCheckingUpdate by remember { mutableStateOf(false) }
+    var consentAccepted by remember { mutableStateOf(OsintEngine.hasAcceptedConsent(context)) }
 
     LaunchedEffect(Unit) {
         OsintEngine.migrateLegacyVaultIfNeeded(context)
         availableUpdate = OsintEngine.checkForAppUpdate(context)
+    }
+
+    if (!consentAccepted) {
+        AuthorisedUseConsentScreen(
+            onAccept = {
+                OsintEngine.acceptConsent(context)
+                consentAccepted = true
+            },
+            onDecline = {
+                (context as? android.app.Activity)?.finish()
+            }
+        )
+        return
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -350,7 +371,7 @@ fun OsintScreen() {
                     if (report != null && currentTab == MainTab.RECON) {
                         IconButton(onClick = {
                             val r = report!!
-                            val pdfUri = OsintEngine.exportTextToPdfUri(context, r.targetLabel, OsintEngine.toJsonReport(r))
+                            val pdfUri = OsintEngine.exportTextToPdfUri(context, r.targetLabel, OsintEngine.toReadablePdfReport(r))
                             val intent = Intent(Intent.ACTION_SEND).apply {
                                 type = "application/pdf"
                                 putExtra(Intent.EXTRA_STREAM, pdfUri)
@@ -466,24 +487,38 @@ fun OsintScreen() {
 
                         isRunning = true
                         scope.launch {
-                            val matches = if (u.isNotEmpty()) {
-                                val handles = if (usePermutations) OsintEngine.generateVariants(u) else listOf(u)
-                                OsintEngine.runUsernameRecon(
-                                    handles = handles,
-                                    selectedCategory = selectedCategory,
-                                    extractMeta = true,
-                                    scraperApiKey = apiKeys.scraperApiKey
+                            val seedPairs = if (u.isNotEmpty() || e.isNotEmpty()) {
+                                OsintEngine.generateCandidateSeeds(
+                                    usernames = if (u.isNotEmpty()) listOf(u) else emptyList(),
+                                    emails = if (e.isNotEmpty()) listOf(e) else emptyList(),
+                                    includeVariants = usePermutations,
+                                    primarySource = "seed"
                                 )
                             } else emptyList()
 
-                            val (enrichments, dossiers) = if (u.isNotEmpty()) {
-                                OsintEngine.fetchPublicEnrichmentsAndDossiers(u, matches, apiKeys)
+                            val rawMatches = if (seedPairs.isNotEmpty()) {
+                                OsintEngine.runUsernameRecon(
+                                    handles = seedPairs.map { it.first },
+                                    selectedCategory = selectedCategory,
+                                    extractMeta = true,
+                                    keys = apiKeys,
+                                    context = context,
+                                    seedSources = seedPairs.associate { (h, src) -> h.lowercase() to src },
+                                    depth = 0
+                                )
+                            } else emptyList()
+
+                            val primaryHandle = u.ifEmpty { seedPairs.firstOrNull()?.first.orEmpty() }
+                            val (enrichments, dossiers) = if (primaryHandle.isNotEmpty()) {
+                                OsintEngine.fetchPublicEnrichmentsAndDossiers(primaryHandle, rawMatches, apiKeys)
                             } else emptyList<PublicEnrichmentItem>() to emptyList()
+
+                            val matches = OsintEngine.scoreFindingsWithEvidence(rawMatches, enrichments)
 
                             val networkSignals = OsintEngine.extractNetworkSignals(matches, enrichments, dossiers)
                             val corrs = OsintEngine.computeCorrelations(matches, enrichments)
                             val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
-                            val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e, apiKeys.hibpApiKey) else null
+                            val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e, apiKeys.hibpApiKey, apiKeys.githubToken) else null
                             val ipRes = if (ip.isNotEmpty()) OsintEngine.lookupIpLocation(ip) else null
                             val phoneRes = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
                             val dorks = buildList {
@@ -492,9 +527,42 @@ fun OsintScreen() {
                             }
 
                             val label = listOf(u, d, e, ip, p).filter { it.isNotEmpty() }.joinToString(" | ")
-                            val newReport = OsintReport(
+                            val nowTs = OsintEngine.utcTimestampNow()
+                            val timeline = buildList {
+                                add(ScanTimelineEvent(nowTs, "scan_start", "Started public OSINT recon for $label"))
+                                if (seedPairs.isNotEmpty()) add(ScanTimelineEvent(nowTs, "depth_0_scan", "Checked ${seedPairs.size} seed(s) — ${matches.count { it.status == "FOUND" }} FOUND, ${matches.count { it.status == "INCONCLUSIVE" }} manual review"))
+                                if (domRes != null) add(ScanTimelineEvent(nowTs, "domain_recon", "DNS/RDAP/crt.sh recon for $d"))
+                                if (emailRes != null) add(ScanTimelineEvent(nowTs, "email_recon", "Email recon for $e"))
+                                if (phoneRes != null) add(ScanTimelineEvent(nowTs, "phone_recon", "Phone metadata for $p"))
+                                if (ipRes != null) add(ScanTimelineEvent(nowTs, "ip_recon", "IP recon for $ip"))
+                                add(ScanTimelineEvent(OsintEngine.utcTimestampNow(), "scan_complete", "Initial scan completed"))
+                            }
+                            val scopeMap = mapOf(
+                                "username" to u,
+                                "email" to e,
+                                "domain" to d,
+                                "phone" to p,
+                                "ip" to ip,
+                                "category" to selectedCategory,
+                                "max_pivot_depth" to OsintEngine.MAX_PIVOT_DEPTH.toString()
+                            )
+                            val targetState = OsintEngine.buildTargetState(
+                                matches = matches,
+                                decisions = emptyMap(),
+                                seedUsername = u,
+                                seedEmail = e,
+                                seedDomain = d,
+                                seedPhone = p
+                            )
+                            val baseReport = OsintReport(
                                 targetLabel = label,
+                                generatedAtUtc = nowTs,
+                                disclaimer = OsintEngine.DISCLAIMER_TEXT,
+                                scanScope = scopeMap,
                                 usernameMatches = matches,
+                                candidateDecisions = emptyMap(),
+                                targetState = targetState,
+                                timeline = timeline,
                                 enrichments = enrichments,
                                 dossiers = dossiers,
                                 networkSignals = networkSignals,
@@ -505,6 +573,7 @@ fun OsintScreen() {
                                 phoneMetadata = phoneRes,
                                 googleDorks = dorks
                             )
+                            val newReport = baseReport.copy(entityGraph = OsintEngine.buildEntityGraph(baseReport))
                             report = newReport
                             OsintEngine.saveScanToRoom(context, newReport)
                             isRunning = false
@@ -512,7 +581,78 @@ fun OsintScreen() {
                     },
                     onPickImage = { imagePicker.launch("image/*") },
                     onOpenDossier = { platform -> activeDossierPlatform = platform },
-                    onOpenIsolatedUrl = { url -> isolatedWebUrl = url }
+                    onOpenIsolatedUrl = { url -> isolatedWebUrl = url },
+                    onCandidateDecision = { match, decision ->
+                        val current = report ?: return@ReconTabContent
+                        val updatedDecisions = current.candidateDecisions.toMutableMap()
+                        updatedDecisions[OsintEngine.candidateKey(match)] = decision
+                        val updatedTarget = OsintEngine.buildTargetState(
+                            matches = current.usernameMatches,
+                            decisions = updatedDecisions,
+                            seedUsername = usernameInput.trim(),
+                            seedEmail = emailInput.trim(),
+                            seedDomain = domainInput.trim(),
+                            seedPhone = phoneInput.trim()
+                        )
+                        val nextTimeline = current.timeline + ScanTimelineEvent(
+                            OsintEngine.utcTimestampNow(),
+                            "candidate_decision",
+                            "${match.platform} (@${match.handle}) marked ${decision.name}"
+                        )
+                        val provisional = current.copy(
+                            candidateDecisions = updatedDecisions,
+                            targetState = updatedTarget,
+                            timeline = nextTimeline
+                        )
+                        val updated = provisional.copy(entityGraph = OsintEngine.buildEntityGraph(provisional))
+                        report = updated
+                        scope.launch { OsintEngine.saveScanToRoom(context, updated) }
+                    },
+                    onConfirmAllCandidates = {
+                        val current = report ?: return@ReconTabContent
+                        val updatedDecisions = current.candidateDecisions.toMutableMap()
+                        current.usernameMatches.filter { it.status == "FOUND" }.forEach { m ->
+                            updatedDecisions[OsintEngine.candidateKey(m)] = CandidateDecision.CONFIRMED
+                        }
+                        val updatedTarget = OsintEngine.buildTargetState(
+                            matches = current.usernameMatches,
+                            decisions = updatedDecisions,
+                            seedUsername = usernameInput.trim(),
+                            seedEmail = emailInput.trim(),
+                            seedDomain = domainInput.trim(),
+                            seedPhone = phoneInput.trim()
+                        )
+                        val nextTimeline = current.timeline + ScanTimelineEvent(
+                            OsintEngine.utcTimestampNow(),
+                            "confirm_all",
+                            "Confirmed ${updatedTarget.confirmedProfiles.size} candidate profile(s)"
+                        )
+                        val provisional = current.copy(
+                            candidateDecisions = updatedDecisions,
+                            targetState = updatedTarget,
+                            timeline = nextTimeline
+                        )
+                        val updated = provisional.copy(entityGraph = OsintEngine.buildEntityGraph(provisional))
+                        report = updated
+                        scope.launch { OsintEngine.saveScanToRoom(context, updated) }
+                    },
+                    onRunPivot = {
+                        val current = report ?: return@ReconTabContent
+                        if (isRunning || current.targetState.confirmedProfiles.isEmpty()) return@ReconTabContent
+                        isRunning = true
+                        scope.launch {
+                            val pivoted = OsintEngine.runPivotStep(
+                                context = context,
+                                currentReport = current,
+                                selectedCategory = selectedCategory,
+                                usePermutations = usePermutations,
+                                keys = apiKeys
+                            )
+                            report = pivoted
+                            OsintEngine.saveScanToRoom(context, pivoted)
+                            isRunning = false
+                        }
+                    }
                 )
             }
 
@@ -528,7 +668,8 @@ fun OsintScreen() {
                         }
                     },
                     onExportPdf = { scan ->
-                        val pdfUri = OsintEngine.exportTextToPdfUri(context, scan.targetLabel, scan.reportJson)
+                        val pdfBody = OsintEngine.fromJsonReport(scan.reportJson)?.let { OsintEngine.toReadablePdfReport(it) } ?: scan.reportJson
+                        val pdfUri = OsintEngine.exportTextToPdfUri(context, scan.targetLabel, pdfBody)
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "application/pdf"
                             putExtra(Intent.EXTRA_STREAM, pdfUri)
@@ -589,7 +730,10 @@ private fun ReconTabContent(
     onRunRecon: () -> Unit,
     onPickImage: () -> Unit,
     onOpenDossier: (String) -> Unit,
-    onOpenIsolatedUrl: (String) -> Unit
+    onOpenIsolatedUrl: (String) -> Unit,
+    onCandidateDecision: (UsernameMatch, CandidateDecision) -> Unit,
+    onConfirmAllCandidates: () -> Unit,
+    onRunPivot: () -> Unit
 ) {
     LazyColumn(
         modifier = modifier
@@ -819,6 +963,66 @@ private fun ReconTabContent(
             }
         }
 
+        report?.let { activeReport ->
+            val graph = if (activeReport.entityGraph.accounts.isEmpty() && activeReport.usernameMatches.any { it.status == "FOUND" }) {
+                OsintEngine.buildEntityGraph(activeReport)
+            } else {
+                activeReport.entityGraph
+            }
+            if (graph.accounts.isNotEmpty() || graph.emails.isNotEmpty() || graph.domains.isNotEmpty() || graph.phones.isNotEmpty()) {
+                item {
+                    SectionHeader("Entity Graph (Person → Accounts → Emails → Domains → Phone)")
+                    InfoCard {
+                        Text("Person: ${graph.personLabel}", color = AccentBlue, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        Text("├─ Accounts (${graph.accounts.size})", color = FoundGreen, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        if (graph.accounts.isEmpty()) {
+                            Text("│   └─ None", color = MutedText, fontSize = 11.sp)
+                        } else {
+                            graph.accounts.forEach { acc ->
+                                val tag = if (acc.confirmed) "CONFIRMED" else acc.confidence
+                                Text("│   ├─ ${acc.platform} (@${acc.username}) [$tag]", color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                            }
+                        }
+                        Text("├─ Emails (${graph.emails.size})", color = AccentBlue, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        if (graph.emails.isEmpty()) {
+                            Text("│   └─ None", color = MutedText, fontSize = 11.sp)
+                        } else {
+                            graph.emails.forEach { em ->
+                                Text("│   ├─ ${em.value} [${em.confidence}]", color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                            }
+                        }
+                        Text("├─ Domains (${graph.domains.size})", color = Color(0xFFC084FC), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        if (graph.domains.isEmpty()) {
+                            Text("│   └─ None", color = MutedText, fontSize = 11.sp)
+                        } else {
+                            graph.domains.forEach { dom ->
+                                Text("│   ├─ ${dom.value} [${dom.confidence}]", color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                            }
+                        }
+                        Text("└─ Phone (${graph.phones.size})", color = Color(0xFFFACC15), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        if (graph.phones.isEmpty()) {
+                            Text("    └─ None", color = MutedText, fontSize = 11.sp)
+                        } else {
+                            graph.phones.forEach { ph ->
+                                Text("    └─ ${ph.value} [${ph.confidence}]", color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (activeReport.timeline.isNotEmpty()) {
+                item {
+                    SectionHeader("Scan Timeline (${activeReport.timeline.size})")
+                    InfoCard {
+                        activeReport.timeline.forEach { ev ->
+                            Text("• [${ev.timestampUtc}] ${ev.stage}: ${ev.detail}", color = MutedText, fontSize = 11.sp)
+                        }
+                    }
+                }
+            }
+        }
+
         report?.correlations?.takeIf { it.isNotEmpty() }?.let { corrs ->
             item {
                 SectionHeader("Cross-Link Correlations")
@@ -857,8 +1061,28 @@ private fun ReconTabContent(
                     else {
                         KeyValueRow("E.164", ph.e164.orEmpty())
                         KeyValueRow("International", ph.international.orEmpty())
-                        KeyValueRow("Country", "${ph.country} (${ph.regionCode})")
+                        ph.national?.let { KeyValueRow("National", it) }
+                        KeyValueRow("Valid / Possible", "${ph.valid} / ${ph.possible}")
+                        KeyValueRow("Region (Geocoder)", ph.regionGeocoder ?: "${ph.country} (${ph.regionCode})")
+                        KeyValueRow("Carrier", ph.carrier ?: "Unknown / VoIP")
                         KeyValueRow("Line Type", ph.lineType.orEmpty())
+                        if (ph.timezones.isNotEmpty()) {
+                            KeyValueRow("Timezones", ph.timezones.joinToString(", "))
+                        }
+                        if (ph.manualReviewDorks.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text("Manual Review Dorks (Tap to open in isolated view):", color = Color(0xFFFACC15), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            ph.manualReviewDorks.forEach { d ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenIsolatedUrl(d.url) }
+                                        .padding(vertical = 3.dp)
+                                ) {
+                                    Text("• ${d.label}: ${d.query}", color = AccentBlue, fontSize = 12.sp)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -872,10 +1096,36 @@ private fun ReconTabContent(
                     else {
                         KeyValueRow("Email", em.email.orEmpty())
                         KeyValueRow("Mail Provider", em.mailProvider.orEmpty())
+                        if (em.generatedSeeds.isNotEmpty()) {
+                            KeyValueRow("Generated Seeds", em.generatedSeeds.joinToString(", "))
+                        }
                         em.gravatarName?.let { KeyValueRow("Gravatar Name", it) }
+                        em.gravatarPreferredUsername?.let { KeyValueRow("Gravatar Username", it) }
                         em.gravatarLocation?.let { KeyValueRow("Location", it) }
                         em.gravatarBio?.let { KeyValueRow("Bio", it) }
                         em.gravatarUrl?.let { KeyValueRow("Gravatar URL", it) }
+                        if (em.gravatarAccounts.isNotEmpty()) {
+                            KeyValueRow("Gravatar Accounts", em.gravatarAccounts.joinToString(", "))
+                        }
+                        if (em.pgpKeys.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text("PGP Keyserver Hits:", color = FoundGreen, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            em.pgpKeys.forEach { k ->
+                                Text("• [${k.source}] ${k.keyId} ${k.uid}".trim(), color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                            }
+                        }
+                        if (em.githubMatches.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text("GitHub Email / Commit Matches:", color = FoundGreen, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            em.githubMatches.forEach { g ->
+                                Text(
+                                    "• ${g.login} (${g.kind}${if (g.repo.isNotEmpty()) " • ${g.repo}" else ""})",
+                                    color = AccentBlue,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.clickable { if (g.url.isNotEmpty()) onOpenIsolatedUrl(g.url) }
+                                )
+                            }
+                        }
                         em.hibpBreaches?.let { breaches ->
                             KeyValueRow("HIBP Breaches", breaches.joinToString(", ").ifEmpty { "None" })
                         }
@@ -927,28 +1177,98 @@ private fun ReconTabContent(
         }
 
         val allMatches = report?.usernameMatches.orEmpty()
-        val verifiedMatches = allMatches.filter { it.isFound }
-        val unverifiedMatches = allMatches.filter { it.isUnverified }
-        val failedMatches = if (showNotFound) allMatches.filter { !it.isFound && !it.isUnverified } else emptyList()
+        val foundMatches = allMatches.filter { it.status == "FOUND" }
+        val inconclusiveMatches = allMatches.filter { it.status == "INCONCLUSIVE" || it.isInconclusive }
+        val failedMatches = allMatches.filter { it.status == "NOT_FOUND" || it.status == "ERROR" || (!it.isFound && !it.isInconclusive && it.status != "FOUND" && it.status != "INCONCLUSIVE") }
 
-        if (verifiedMatches.isNotEmpty()) {
-            item { SectionHeader("Verified Matches (${verifiedMatches.size})") }
-            items(verifiedMatches) { item ->
-                MatchResultCard(item) { onOpenDossier(item.platform) }
+        var expandManualReview by remember(report) { mutableStateOf(false) }
+        var expandFailedChecks by remember(report) { mutableStateOf(false) }
+
+        if (foundMatches.isNotEmpty()) {
+            val confirmedMatches = foundMatches.filter {
+                report?.candidateDecisions?.get(OsintEngine.candidateKey(it)) == CandidateDecision.CONFIRMED
+            }
+            val confirmedCount = confirmedMatches.size
+            val maxDepthReached = confirmedMatches.maxOfOrNull { it.depth } ?: 0
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            SectionHeader("Found Candidates (${foundMatches.size})")
+                            Text(
+                                "$confirmedCount confirmed for Target",
+                                color = if (confirmedCount > 0) FoundGreen else MutedText,
+                                fontSize = 11.sp
+                            )
+                        }
+                        OutlinedButton(onClick = onConfirmAllCandidates) {
+                            Text("Confirm All", color = FoundGreen, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+                    if (confirmedCount > 0 && maxDepthReached < OsintEngine.MAX_PIVOT_DEPTH) {
+                        Button(
+                            onClick = onRunPivot,
+                            enabled = !isRunning,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = FoundGreen, contentColor = AppBg)
+                        ) {
+                            Text(
+                                "Pivot from Confirmed Targets (Depth ${maxDepthReached + 1}/${OsintEngine.MAX_PIVOT_DEPTH})",
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+            items(foundMatches) { item ->
+                val decision = report?.candidateDecisions?.get(OsintEngine.candidateKey(item)) ?: CandidateDecision.PENDING
+                CandidateProfileCard(
+                    item = item,
+                    decision = decision,
+                    onConfirm = { onCandidateDecision(item, CandidateDecision.CONFIRMED) },
+                    onReject = { onCandidateDecision(item, CandidateDecision.REJECTED) },
+                    onOpenDossier = { onOpenDossier(item.platform) }
+                )
             }
         }
 
-        if (unverifiedMatches.isNotEmpty()) {
-            item { SectionHeader("Needs Manual Review - Login-Walled (${unverifiedMatches.size})") }
-            items(unverifiedMatches) { item ->
-                MatchResultCard(item) { onOpenDossier(item.platform) }
+        if (inconclusiveMatches.isNotEmpty()) {
+            item {
+                CollapsibleSectionHeader(
+                    title = "Needs manual review (${inconclusiveMatches.size})",
+                    subtitle = "Auth-gated, rate-limited, or disabled sites — not counted as findings",
+                    expanded = expandManualReview,
+                    accentColor = Color(0xFFFACC15),
+                    onToggle = { expandManualReview = !expandManualReview }
+                )
+            }
+            if (expandManualReview) {
+                items(inconclusiveMatches) { item ->
+                    MatchResultCard(item) { onOpenIsolatedUrl(item.finalUrl) }
+                }
             }
         }
 
         if (failedMatches.isNotEmpty()) {
-            item { SectionHeader("Not Found / Soft-404 (${failedMatches.size})") }
-            items(failedMatches) { item ->
-                MatchResultCard(item) { /* Not found; no dossier */ }
+            val showFailed = expandFailedChecks || showNotFound
+            item {
+                CollapsibleSectionHeader(
+                    title = "Not found / Errors (${failedMatches.size})",
+                    subtitle = "Collapsed by default",
+                    expanded = showFailed,
+                    accentColor = MutedText,
+                    onToggle = { expandFailedChecks = !expandFailedChecks }
+                )
+            }
+            if (showFailed) {
+                items(failedMatches) { item ->
+                    MatchResultCard(item) { /* Not found; no dossier */ }
+                }
             }
         }
     }
@@ -1141,11 +1461,282 @@ private fun SettingsTabContent(
 }
 
 @Composable
-private fun MatchResultCard(item: UsernameMatch, onClick: () -> Unit) {
+private fun AuthorisedUseConsentScreen(
+    onAccept: () -> Unit,
+    onDecline: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AppBg)
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Default.Security, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(28.dp))
+                    Text("Authorised Use & Public Data Policy", color = AccentBlue, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                }
+                Text(
+                    "Social OSINT is strictly for authorised cybersecurity assessments (with target consent) or self-reconnaissance.",
+                    color = Color(0xFFE2E8F0),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    "• Public data only — no login-wall, CAPTCHA, or anti-bot bypass.\n" +
+                        "• No scraping of private profiles or logged-in content.\n" +
+                        "• Instagram is not scraped; only the official Graph API Business Discovery token is used if provided.\n" +
+                        "• No account-recovery enumeration or breach-dump scraping (only official HIBP with your own key).",
+                    color = MutedText,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = onDecline, modifier = Modifier.weight(1f)) {
+                        Text("Exit", color = MutedText)
+                    }
+                    Button(
+                        onClick = onAccept,
+                        modifier = Modifier.weight(1.4f),
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                    ) {
+                        Text("I Confirm Authorised Use", fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleSectionHeader(
+    title: String,
+    subtitle: String,
+    expanded: Boolean,
+    accentColor: Color,
+    onToggle: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SubCardBg),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onToggle() }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(title, color = accentColor, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text(subtitle, color = MutedText, fontSize = 11.sp)
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = accentColor
+            )
+        }
+    }
+}
+
+@Composable
+private fun CandidateProfileCard(
+    item: UsernameMatch,
+    decision: CandidateDecision,
+    onConfirm: () -> Unit,
+    onReject: () -> Unit,
+    onOpenDossier: () -> Unit
+) {
     val badgeColor = when {
-        item.isFound -> FoundGreen
-        item.isUnverified -> Color(0xFFFACC15)
+        item.verificationState != "UNVERIFIED" -> FoundGreen
+        else -> Color(0xFFFACC15)
+    }
+    val badgeText = if (item.verificationState == "UNVERIFIED") "UNVERIFIED [LOW]" else "FOUND [${item.confidence}]"
+    val borderTint = when (decision) {
+        CandidateDecision.CONFIRMED -> FoundGreen.copy(alpha = 0.12f)
+        CandidateDecision.REJECTED -> ErrorRed.copy(alpha = 0.08f)
+        CandidateDecision.PENDING -> CardBg
+    }
+    val displayName = item.metadata["display_name"] ?: item.metadata["ld_name"] ?: item.handle
+    val bio = item.metadata["bio"] ?: item.metadata["ld_description"] ?: ""
+    val avatarUrl = item.metadata["avatar_url"].orEmpty()
+    var showWhyMatch by remember(item) { mutableStateOf(false) }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = if (decision == CandidateDecision.PENDING) CardBg else CardBg),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().clickable { onOpenDossier() }
+    ) {
+        Column(
+            modifier = Modifier
+                .background(borderTint)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                NetworkBitmapImage(
+                    url = avatarUrl,
+                    contentDescription = displayName,
+                    modifier = Modifier.size(44.dp).clip(CircleShape).background(SubCardBg)
+                ) {
+                    Icon(Icons.Default.Person, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(28.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayName,
+                        color = Color(0xFFE2E8F0),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${item.platform} • @${item.handle}" + if (item.seedSource == "generated") " • generated" else "",
+                        color = AccentBlue,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    color = badgeColor.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.width(136.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (bio.isNotBlank()) {
+                Text(bio, color = MutedText, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Text(item.finalUrl, color = AccentBlue, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(SubCardBg.copy(alpha = 0.7f))
+                    .clickable { showWhyMatch = !showWhyMatch }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (item.evidence.isEmpty()) {
+                        "Why this match? (No corroboration — UNVERIFIED)"
+                    } else {
+                        "Why this match? (${item.evidence.size} evidence signal(s))"
+                    },
+                    color = if (item.evidence.isEmpty()) Color(0xFFFACC15) else FoundGreen,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (showWhyMatch) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    tint = MutedText,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            if (showWhyMatch) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(AppBg.copy(alpha = 0.65f))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (item.evidence.isEmpty()) {
+                        Text(
+                            "Matched handle on this platform only; no cross-platform avatar, bio, website, name, rel=\"me\", or Keybase proof matched yet.",
+                            color = MutedText,
+                            fontSize = 11.sp
+                        )
+                    } else {
+                        item.evidence.forEach { ev ->
+                            Text("• ${ev.description}", color = Color(0xFFE2E8F0), fontSize = 11.sp)
+                            Text("  Source: ${ev.sourceUrl} (${ev.timestampUtc})", color = MutedText, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onConfirm,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (decision == CandidateDecision.CONFIRMED) FoundGreen else SubCardBg,
+                        contentColor = if (decision == CandidateDecision.CONFIRMED) AppBg else FoundGreen
+                    )
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("This is the target", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = onReject,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (decision == CandidateDecision.REJECTED) ErrorRed.copy(alpha = 0.2f) else Color.Transparent,
+                        contentColor = if (decision == CandidateDecision.REJECTED) ErrorRed else MutedText
+                    )
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Not the target", fontSize = 11.sp, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchResultCard(item: UsernameMatch, onClick: () -> Unit) {
+    val isInconclusive = item.status == "INCONCLUSIVE" || item.isInconclusive
+    val isFound = item.status == "FOUND"
+    val badgeColor = when {
+        isFound && item.verificationState != "UNVERIFIED" -> FoundGreen
+        isFound -> Color(0xFFFACC15)
+        isInconclusive -> Color(0xFFFACC15)
+        item.status == "ERROR" -> ErrorRed
         else -> MutedText
+    }
+    val badgeText = when {
+        isFound && item.verificationState == "UNVERIFIED" -> "UNVERIFIED [LOW]"
+        isFound -> "FOUND [${item.confidence}]"
+        isInconclusive -> "MANUAL REVIEW"
+        item.status == "ERROR" -> "ERROR"
+        else -> "NOT FOUND"
     }
     Card(
         colors = CardDefaults.cardColors(containerColor = CardBg),
@@ -1161,14 +1752,29 @@ private fun MatchResultCard(item: UsernameMatch, onClick: () -> Unit) {
                 Text(
                     "${item.platform} • ${item.category} (${item.handle})",
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFFE2E8F0)
+                    color = Color(0xFFE2E8F0),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                Text(
-                    "${item.status} [${item.confidence}]",
-                    color = badgeColor,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 12.sp
-                )
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    color = badgeColor.copy(alpha = 0.16f),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.width(136.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
             Text(item.finalUrl, color = AccentBlue, fontSize = 12.sp)
             item.reason?.let { Text(it, color = MutedText, fontSize = 11.sp) }
@@ -1180,8 +1786,10 @@ private fun MatchResultCard(item: UsernameMatch, onClick: () -> Unit) {
                 )
             }
             item.metadata["bio"]?.let { Text(it, color = MutedText, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            if (item.isFound || item.isUnverified) {
+            if (isFound) {
                 Text("Tap to open in-app Profile Dossier", color = AccentBlue, fontSize = 11.sp)
+            } else if (isInconclusive) {
+                Text("Tap to open in isolated view for manual review", color = Color(0xFFFACC15), fontSize = 11.sp)
             }
         }
     }

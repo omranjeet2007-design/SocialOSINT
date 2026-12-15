@@ -240,12 +240,20 @@ fun ProfileDossierScreen(
                                 }
                                 Text("@${active.handle} • ${active.platform}", color = DossierBlue, fontSize = 13.sp)
                                 val statusColor = if (active.status == "FOUND") DossierGreen else DossierYellow
-                                Text(
-                                    text = "${active.status} [${active.confidence}]",
-                                    color = statusColor,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 12.sp
-                                )
+                                Surface(
+                                    color = statusColor.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "${active.status} [${active.confidence}]",
+                                        color = statusColor,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
                             }
                         }
 
