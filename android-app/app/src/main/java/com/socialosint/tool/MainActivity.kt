@@ -735,6 +735,9 @@ private fun ReconTabContent(
     onConfirmAllCandidates: () -> Unit,
     onRunPivot: () -> Unit
 ) {
+    var expandManualReview by remember(report) { mutableStateOf(false) }
+    var expandFailedChecks by remember(report) { mutableStateOf(false) }
+
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
@@ -1180,9 +1183,6 @@ private fun ReconTabContent(
         val foundMatches = allMatches.filter { it.status == "FOUND" }
         val inconclusiveMatches = allMatches.filter { it.status == "INCONCLUSIVE" || it.isInconclusive }
         val failedMatches = allMatches.filter { it.status == "NOT_FOUND" || it.status == "ERROR" || (!it.isFound && !it.isInconclusive && it.status != "FOUND" && it.status != "INCONCLUSIVE") }
-
-        var expandManualReview by remember(report) { mutableStateOf(false) }
-        var expandFailedChecks by remember(report) { mutableStateOf(false) }
 
         if (foundMatches.isNotEmpty()) {
             val confirmedMatches = foundMatches.filter {
