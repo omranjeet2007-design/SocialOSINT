@@ -148,6 +148,34 @@ def api_recon():
     return jsonify(result)
 
 
+@app.post("/api/pivot")
+def api_pivot():
+    """Extract fingerprints from a locked anchor profile and pivot across candidates, @handles, and dorks."""
+    payload = request.get_json(silent=True) or {}
+    anchor = payload.get("anchor")
+    candidates = payload.get("candidates")
+    category = payload.get("category") or None
+
+    if not isinstance(anchor, dict) or not (anchor.get("final_url") or "").strip():
+        return jsonify({"error": "Provide 'anchor' as an object containing 'final_url'."}), 400
+
+    if not isinstance(candidates, list):
+        candidates = []
+
+    sites = osint_tool.load_sites(None, category)
+    fp = osint_tool.extract_target_fingerprints(anchor)
+    pivot_result = asyncio.run(
+        osint_tool.pivot_on_fingerprints(
+            fingerprints=fp,
+            all_candidates=candidates,
+            sites=sites,
+            concurrency=6,
+            timeout=12,
+        )
+    )
+    return jsonify(pivot_result)
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "5000"))
     app.run(host="0.0.0.0", port=port)

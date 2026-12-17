@@ -2353,6 +2353,281 @@ def compute_correlations(report: dict) -> list[dict]:
     return correlations
 
 
+def extract_target_fingerprints(anchor: dict) -> dict:
+    """Extract pivotable digital fingerprints from a single locked profile's metadata."""
+    meta = anchor.get("metadata") or {}
+    anchor_platform = anchor.get("platform", "")
+    anchor_handle = (anchor.get("username") or anchor.get("handle") or "").strip()
+    anchor_url = (anchor.get("final_url") or anchor.get("url") or "").strip()
+    display_name = (meta.get("display_name") or meta.get("ld_name") or "").strip()
+
+    raw_bio = (
+        meta.get("bio")
+        or meta.get("ld_description")
+        or meta.get("og:description")
+        or meta.get("description")
+        or ""
+    ).strip()
+    bio_clean = re.sub(r"\s+", " ", raw_bio).strip()
+    bio_snippet = bio_clean[:70].strip() if len(bio_clean) >= 16 else ""
+
+    avatar_ahash = (meta.get("avatar_ahash") or "").strip()
+    avatar_url = (meta.get("avatar_url") or "").strip()
+
+    links: list[str] = []
+    seen_links: set[str] = set()
+
+    def _add_link(raw_u: str) -> None:
+        u = (raw_u or "").strip()
+        if u.startswith(("http://", "https://")) and u.lower() not in seen_links:
+            seen_links.add(u.lower())
+            links.append(u)
+
+    for key in ("external_website", "public_links", "ld_sameAs"):
+        val = meta.get(key) or ""
+        for part in str(val).split(","):
+            _add_link(part)
+    for found_u in URL_RE.findall(bio_clean):
+        _add_link(found_u)
+
+    emails: list[str] = []
+    seen_emails: set[str] = set()
+    for em_raw in (meta.get("public_mailto") or "").split(","):
+        em = em_raw.strip().lower()
+        if EMAIL_RE.fullmatch(em) and em not in seen_emails:
+            seen_emails.add(em)
+            emails.append(em)
+    for em in EMAIL_RE.findall(bio_clean):
+        em_low = em.strip().lower()
+        if em_low not in seen_emails:
+            seen_emails.add(em_low)
+            emails.append(em_low)
+
+    mentioned_handles: list[str] = []
+    seen_handles: set[str] = set()
+    anchor_low = anchor_handle.lower()
+    for h in MENTION_RE.findall(bio_clean):
+        h_low = h.strip().lower()
+        if h_low and h_low != anchor_low and h_low not in RESERVED_SOCIAL_SLUGS and h_low not in seen_handles:
+            seen_handles.add(h_low)
+            mentioned_handles.append(h.strip())
+
+    return {
+        "anchor_platform": anchor_platform,
+        "anchor_handle": anchor_handle,
+        "anchor_url": anchor_url,
+        "display_name": display_name,
+        "bio_snippet": bio_snippet,
+        "avatar_ahash": avatar_ahash,
+        "avatar_url": avatar_url,
+        "links": links,
+        "emails": emails,
+        "mentioned_handles": mentioned_handles,
+    }
+
+
+def score_candidate_against_anchor(candidate: dict, fp: dict) -> tuple[int, list[str]]:
+    """Score a FOUND candidate (0-100) against a locked anchor's fingerprints with transparent reasons."""
+    meta = candidate.get("metadata") or {}
+    score = 0
+    reasons: list[str] = []
+
+    anchor_url = (fp.get("anchor_url") or "").strip().lower().rstrip("/")
+    cand_url = (candidate.get("final_url") or candidate.get("url") or "").strip().lower().rstrip("/")
+
+    # 1. Avatar perceptual hash
+    fp_hash = (fp.get("avatar_ahash") or "").strip()
+    cand_hash = (meta.get("avatar_ahash") or "").strip()
+    if fp_hash and cand_hash:
+        dist = hamming_distance_hex(fp_hash, cand_hash)
+        if dist <= 4:
+            score += 45
+            reasons.append(f"Matching avatar perceptual hash (aHash distance {dist}, +45)")
+        elif dist <= 10:
+            score += 20
+            reasons.append(f"Similar avatar perceptual hash (aHash distance {dist}, +20)")
+
+    # 2. Direct backlink to anchor_url
+    cand_link_blob = " ".join([
+        meta.get("public_links") or "",
+        meta.get("ld_sameAs") or "",
+        meta.get("external_website") or "",
+        meta.get("bio") or "",
+        meta.get("ld_description") or "",
+    ]).lower()
+    if anchor_url and cand_url != anchor_url and anchor_url in cand_link_blob:
+        score += 35
+        reasons.append(f"Direct backlink to anchor {fp.get('anchor_url')} (+35)")
+
+    # 3. Shared outbound link
+    fp_norm_links = {_normalize_website_url(u) for u in (fp.get("links") or [])}
+    fp_norm_links.discard("")
+    if anchor_url:
+        fp_norm_links.discard(_normalize_website_url(anchor_url))
+    cand_links_raw = []
+    for key in ("public_links", "ld_sameAs", "external_website"):
+        cand_links_raw.extend(part.strip() for part in str(meta.get(key) or "").split(",") if part.strip())
+    cand_links_raw.extend(URL_RE.findall(meta.get("bio") or ""))
+    cand_norm_links = {_normalize_website_url(u) for u in cand_links_raw}
+    cand_norm_links.discard("")
+    shared_links = sorted(fp_norm_links & cand_norm_links)
+    if shared_links:
+        score += 25
+        reasons.append(f"Shared outbound link: {', '.join(shared_links[:2])} (+25)")
+
+    # 4. Shared public email
+    fp_emails = {e.strip().lower() for e in (fp.get("emails") or []) if e.strip()}
+    cand_emails = {
+        e.strip().lower()
+        for e in (meta.get("public_mailto") or "").split(",")
+        if EMAIL_RE.fullmatch(e.strip())
+    }
+    cand_emails.update(e.lower() for e in EMAIL_RE.findall(meta.get("bio") or ""))
+    shared_emails = sorted(fp_emails & cand_emails)
+    if shared_emails:
+        score += 40
+        reasons.append(f"Shared public email: {', '.join(shared_emails[:2])} (+40)")
+
+    # 5. Bio phrase overlap
+    fp_bio = re.sub(r"\s+", " ", (fp.get("bio_snippet") or "").strip()).lower()
+    cand_bio = re.sub(r"\s+", " ", (meta.get("bio") or meta.get("ld_description") or "").strip()).lower()
+    if len(fp_bio) >= 16 and len(cand_bio) >= 16:
+        fp_words = {w for w in re.findall(r"[a-z0-9]{3,}", fp_bio)}
+        cand_words = {w for w in re.findall(r"[a-z0-9]{3,}", cand_bio)}
+        if fp_bio[:28] in cand_bio or cand_bio[:28] in fp_bio or len(fp_words & cand_words) >= 4:
+            score += 25
+            reasons.append("Bio phrase overlap (+25)")
+
+    # 6. Exact display name match
+    fp_name = (fp.get("display_name") or "").strip().lower()
+    cand_name = (meta.get("display_name") or meta.get("ld_name") or "").strip().lower()
+    if len(fp_name) >= 3 and cand_name == fp_name:
+        score += 15
+        reasons.append(f"Exact display name match '{fp.get('display_name')}' (+15)")
+
+    return min(100, score), reasons
+
+
+async def _run_fingerprint_google_dorks(
+    fp: dict,
+    timeout: int,
+    proxy: str | None = None,
+) -> list[dict]:
+    """Query Google Custom Search API (when configured) for extracted target fingerprints."""
+    if not GOOGLE_API_KEY or not GOOGLE_CX:
+        return []
+
+    queries: list[tuple[str, str]] = []
+    handle = (fp.get("anchor_handle") or "").strip()
+    display_name = (fp.get("display_name") or "").strip()
+    bio_snippet = (fp.get("bio_snippet") or "").strip()
+
+    if handle:
+        queries.append(("Exact Handle Mention", f'"{handle}"'))
+    if display_name and handle and display_name.lower() != handle.lower():
+        queries.append(("Name + Handle", f'"{display_name}" "{handle}"'))
+    if bio_snippet:
+        queries.append(("Bio Snippet", f'"{bio_snippet}"'))
+    for em in (fp.get("emails") or [])[:2]:
+        queries.append(("Extracted Email", f'"{em}"'))
+
+    if not queries:
+        return []
+
+    results: list[dict] = []
+    endpoint = "https://www.googleapis.com/customsearch/v1"
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    async with aiohttp.ClientSession() as session:
+        for category, query in queries:
+            params = {"key": GOOGLE_API_KEY, "cx": GOOGLE_CX, "q": query, "num": 5}
+            try:
+                async with session.get(endpoint, params=params, timeout=client_timeout, proxy=proxy) as resp:
+                    if resp.status != 200:
+                        continue
+                    payload = await resp.json()
+                    for item in payload.get("items", []):
+                        results.append({
+                            "category": category,
+                            "query": query,
+                            "title": item.get("title", ""),
+                            "link": item.get("link", ""),
+                            "snippet": item.get("snippet", "").replace("\n", " ").strip(),
+                        })
+            except Exception:
+                pass
+    return results
+
+
+async def pivot_on_fingerprints(
+    fingerprints: dict,
+    all_candidates: list[dict],
+    sites: dict,
+    concurrency: int = 6,
+    timeout: int = 12,
+    proxy: str | None = None,
+) -> dict:
+    """Score existing FOUND candidates, scan up to 3 bio @handles, and run fingerprint Google dorks."""
+    found_candidates = [c for c in all_candidates if c.get("status") == "FOUND"]
+    scored_matches: list[dict] = []
+    for cand in found_candidates:
+        score, reasons = score_candidate_against_anchor(cand, fingerprints)
+        scored_matches.append({
+            "platform": cand.get("platform", ""),
+            "username": cand.get("username") or cand.get("handle") or "",
+            "final_url": cand.get("final_url") or cand.get("url") or "",
+            "status": cand.get("status", "FOUND"),
+            "match_score": score,
+            "match_reasons": reasons,
+            "is_anchor": (
+                (cand.get("final_url") or cand.get("url") or "").strip().lower().rstrip("/")
+                == (fingerprints.get("anchor_url") or "").strip().lower().rstrip("/")
+                and cand.get("platform", "").lower() == (fingerprints.get("anchor_platform") or "").lower()
+            ),
+            "checked_at_utc": cand.get("checked_at_utc") or datetime.now(dt_timezone.utc).isoformat(),
+            "metadata": cand.get("metadata") or {},
+        })
+    scored_matches.sort(key=lambda x: (x["is_anchor"], x["match_score"]), reverse=True)
+
+    already_checked = {
+        str(c.get("username") or c.get("handle") or "").strip().lower()
+        for c in all_candidates
+    }
+    if fingerprints.get("anchor_handle"):
+        already_checked.add(fingerprints["anchor_handle"].strip().lower())
+
+    secondary_handles = [
+        h for h in (fingerprints.get("mentioned_handles") or [])
+        if h.strip() and h.strip().lower() not in already_checked
+    ][:3]
+
+    secondary_recon: list[dict] = []
+    if secondary_handles and sites:
+        secondary_recon = await run_username_recon(
+            usernames=secondary_handles,
+            sites=sites,
+            concurrency=concurrency,
+            timeout=timeout,
+            extract_meta=True,
+            proxy=proxy,
+            seed_sources={h.lower(): "pivoted" for h in secondary_handles},
+            depth=1,
+        )
+        for sec in secondary_recon:
+            if sec.get("status") == "FOUND":
+                s_score, s_reasons = score_candidate_against_anchor(sec, fingerprints)
+                sec["match_score"] = s_score
+                sec["match_reasons"] = s_reasons
+
+    fingerprint_dorks = await _run_fingerprint_google_dorks(fingerprints, timeout=timeout, proxy=proxy)
+
+    return {
+        "fingerprints": fingerprints,
+        "scored_matches": scored_matches,
+        "secondary_handle_recon": secondary_recon,
+        "fingerprint_dorks": fingerprint_dorks,
+    }
+
+
 def extract_network_signals(report: dict) -> dict:
     """Extract top-mentioned handles, emails, and external domains across bios, links, and posts."""
     mention_counts: Counter = Counter()
@@ -2937,6 +3212,42 @@ def render_console_report(report: dict, show_all: bool = False) -> None:
                 phone_table.add_row(f"Manual Dork ({d['label']})", f"{d['query']}\n[dim]{d['url']}[/dim]")
         console.print(phone_table)
 
+    pivot_data = report.get("target_pivot")
+    if pivot_data:
+        fp = pivot_data.get("fingerprints") or {}
+        p_table = Table(title=f"Target-Lock Pivot Dossier (Anchor: {fp.get('anchor_platform', '')} @{fp.get('anchor_handle', '')})")
+        p_table.add_column("Platform", style="bold")
+        p_table.add_column("Handle", style="cyan")
+        p_table.add_column("Score", style="green", justify="right")
+        p_table.add_column("Match Reasons")
+        p_table.add_column("Source URL")
+        for sm in pivot_data.get("scored_matches", []):
+            score_txt = "ANCHOR" if sm.get("is_anchor") else f"{sm.get('match_score', 0)}%"
+            reasons_txt = "; ".join(sm.get("match_reasons") or []) or "No shared fingerprints"
+            p_table.add_row(sm.get("platform", ""), f"@{sm.get('username', '')}", score_txt, reasons_txt, sm.get("final_url", ""))
+        console.print(p_table)
+
+        sec_found = [s for s in pivot_data.get("secondary_handle_recon", []) if s.get("status") == "FOUND"]
+        if sec_found:
+            s_table = Table(title="Secondary @Handle Recon Hits (from Locked Bio)")
+            s_table.add_column("Handle", style="cyan")
+            s_table.add_column("Platform", style="bold")
+            s_table.add_column("Score", justify="right")
+            s_table.add_column("URL")
+            for s in sec_found:
+                s_table.add_row(f"@{s.get('username', '')}", s.get("platform", ""), f"{s.get('match_score', 0)}%", s.get("final_url", ""))
+            console.print(s_table)
+
+        fp_dorks = pivot_data.get("fingerprint_dorks") or []
+        if fp_dorks:
+            fd_table = Table(title="Fingerprint Google Custom Search Dorks")
+            fd_table.add_column("Category", style="cyan")
+            fd_table.add_column("Title")
+            fd_table.add_column("Link")
+            for d in fp_dorks:
+                fd_table.add_row(d.get("category", ""), d.get("title", ""), d.get("link", ""))
+            console.print(fd_table)
+
     graph = report.get("entity_graph") or build_entity_graph(report)
     person_label = (graph.get("person") or {}).get("label") or "Target"
     tree = Tree(f"[bold cyan]Entity Graph: {person_label}[/bold cyan]")
@@ -3056,6 +3367,39 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
         for c in report.get("correlations", [])
     )
 
+    pivot_data = report.get("target_pivot")
+    if pivot_data:
+        fp = pivot_data.get("fingerprints") or {}
+        pivot_rows = "".join(
+            f"<tr><td>{esc(sm.get('platform', ''))}</td><td>@{esc(sm.get('username', ''))}</td>"
+            f"<td class='found'>{'ANCHOR' if sm.get('is_anchor') else str(sm.get('match_score', 0)) + '%'}</td>"
+            f"<td><small>{esc('; '.join(sm.get('match_reasons') or []) or 'No shared fingerprints')}</small></td>"
+            f"<td><a href='{esc(sm.get('final_url', ''))}' target='_blank' rel='noopener'>{esc(sm.get('final_url', ''))}</a></td>"
+            f"<td><small>{esc(sm.get('checked_at_utc', ''))}</small></td></tr>"
+            for sm in pivot_data.get("scored_matches", [])
+        )
+        sec_rows = "".join(
+            f"<li><strong>{esc(s.get('platform', ''))}</strong> (@{esc(s.get('username', ''))}, {esc(str(s.get('match_score', 0)))}%): "
+            f"<a href='{esc(s.get('final_url', ''))}' target='_blank' rel='noopener'>{esc(s.get('final_url', ''))}</a></li>"
+            for s in pivot_data.get("secondary_handle_recon", []) if s.get("status") == "FOUND"
+        )
+        fp_dork_rows = "".join(
+            f"<li><strong>[{esc(d.get('category', ''))}]</strong> <a href='{esc(d.get('link', ''))}' target='_blank' rel='noopener'>{esc(d.get('title', ''))}</a></li>"
+            for d in pivot_data.get("fingerprint_dorks", [])
+        )
+        pivot_section_html = (
+            f"<section><h2>Target-Lock Pivot Dossier</h2>"
+            f"<p><strong>Locked Anchor:</strong> {esc(fp.get('anchor_platform', ''))} (@{esc(fp.get('anchor_handle', ''))}) — "
+            f"<a href='{esc(fp.get('anchor_url', ''))}' target='_blank' rel='noopener'>{esc(fp.get('anchor_url', ''))}</a></p>"
+            f"<table><thead><tr><th>Platform</th><th>Handle</th><th>Score</th><th>Match Reasons</th><th>Source URL</th><th>Timestamp</th></tr></thead>"
+            f"<tbody>{pivot_rows or '<tr><td colspan=\"6\" class=\"muted\">No scored matches.</td></tr>'}</tbody></table>"
+            + (f"<h3>Secondary @Handle Hits</h3><ul>{sec_rows}</ul>" if sec_rows else "")
+            + (f"<h3>Fingerprint Google Dorks</h3><ul>{fp_dork_rows}</ul>" if fp_dork_rows else "")
+            + "</section>"
+        )
+    else:
+        pivot_section_html = ""
+
     phone = report.get("phone_recon", {})
     if not phone:
         phone_block = "<p class='muted'>No phone target provided.</p>"
@@ -3153,6 +3497,7 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
     <h2>Cross-Link Correlations</h2>
     <ul>{corr_rows or '<li class="muted">No cross-link correlations detected.</li>'}</ul>
   </section>
+  {pivot_section_html}
 
   <section><h2>Public API Enrichments</h2><pre>{enrich_json}</pre></section>
   <section><h2>Domain Recon</h2><pre>{domain_json}</pre></section>
@@ -3184,6 +3529,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--proxy", default=None, help="Optional HTTP/SOCKS proxy URL (e.g., http://127.0.0.1:8080)")
     parser.add_argument("--hibp-key", default="", help="Optional Have I Been Pwned API key for email breach check")
     parser.add_argument("--permutations", action="store_true", help="Also check common handle variations")
+    parser.add_argument("--lock", action="store_true", help="Lock one FOUND profile as anchor and pivot on its digital fingerprints")
     parser.add_argument("--yes-all", action="store_true", help="Non-interactive mode: auto-confirm all FOUND candidate profiles")
     parser.add_argument("--show-all", action="store_true", help="Also print NOT_FOUND and ERROR checks in console output")
     parser.add_argument("--no-meta", action="store_true", help="Skip HTML metadata and public link extraction")
@@ -3570,6 +3916,49 @@ async def async_main(args: argparse.Namespace) -> None:
             report["profile_dossiers"] = build_profile_dossiers(report)
             report["network_signals"] = extract_network_signals(report)
             report["correlations"] = compute_correlations(report)
+            if args.lock:
+                found_for_lock = [r for r in report["username_recon"] if r.get("status") == "FOUND"]
+                if found_for_lock:
+                    lock_table = Table(title="Select Anchor Profile to Lock & Trace")
+                    lock_table.add_column("#", style="cyan", justify="right")
+                    lock_table.add_column("Platform", style="bold")
+                    lock_table.add_column("Handle", style="cyan")
+                    lock_table.add_column("Display Name")
+                    lock_table.add_column("URL")
+                    for idx, item in enumerate(found_for_lock, start=1):
+                        m = item.get("metadata") or {}
+                        lock_table.add_row(
+                            str(idx),
+                            item["platform"],
+                            f"@{item['username']}",
+                            m.get("display_name") or m.get("ld_name") or item["username"],
+                            item["final_url"],
+                        )
+                    console.print(lock_table)
+                    try:
+                        raw_pick = input("Lock profile # (or 0 to skip) [1]: ").strip()
+                    except EOFError:
+                        raw_pick = "1"
+                    pick_idx = 1 if raw_pick == "" else (int(raw_pick) if raw_pick.isdigit() else 0)
+                    if 1 <= pick_idx <= len(found_for_lock):
+                        anchor_profile = found_for_lock[pick_idx - 1]
+                        fp = extract_target_fingerprints(anchor_profile)
+                        console.print(
+                            f"[cyan]Locking anchor {fp['anchor_platform']} (@{fp['anchor_handle']}) and pivoting on fingerprints...[/cyan]"
+                        )
+                        report["target_pivot"] = await pivot_on_fingerprints(
+                            fingerprints=fp,
+                            all_candidates=report["username_recon"],
+                            sites=sites,
+                            concurrency=args.concurrency,
+                            timeout=args.timeout,
+                            proxy=args.proxy,
+                        )
+                        report["timeline"].append({
+                            "timestamp_utc": datetime.now(dt_timezone.utc).isoformat(),
+                            "stage": "target_lock_pivot",
+                            "detail": f"Locked {fp['anchor_platform']} (@{fp['anchor_handle']}) and scored {len(report['target_pivot']['scored_matches'])} candidate(s)",
+                        })
             if args.username and not args.no_dorks:
                 report["google_dorks"].extend(await run_google_dorks(args.username, is_phone=False, timeout=args.timeout, proxy=args.proxy))
 

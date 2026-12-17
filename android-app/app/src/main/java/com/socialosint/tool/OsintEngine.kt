@@ -323,6 +323,38 @@ data class EntityGraph(
     val phones: List<EntityGraphNode> = emptyList()
 )
 
+data class TargetFingerprints(
+    val anchorPlatform: String,
+    val anchorHandle: String,
+    val anchorUrl: String,
+    val displayName: String = "",
+    val bioSnippet: String = "",
+    val avatarAHash: String = "",
+    val avatarUrl: String = "",
+    val links: List<String> = emptyList(),
+    val emails: List<String> = emptyList(),
+    val mentionedHandles: List<String> = emptyList()
+)
+
+data class ScoredPivotMatch(
+    val platform: String,
+    val username: String,
+    val finalUrl: String,
+    val status: String,
+    val matchScore: Int,
+    val matchReasons: List<String> = emptyList(),
+    val isAnchor: Boolean = false,
+    val checkedAtUtc: String = "",
+    val metadata: Map<String, String> = emptyMap()
+)
+
+data class TargetPivotResult(
+    val fingerprints: TargetFingerprints,
+    val scoredMatches: List<ScoredPivotMatch> = emptyList(),
+    val secondaryHandleRecon: List<UsernameMatch> = emptyList(),
+    val fingerprintDorks: List<GoogleDorkResult> = emptyList()
+)
+
 data class OsintReport(
     val targetLabel: String,
     val generatedAtUtc: String = "",
@@ -333,6 +365,7 @@ data class OsintReport(
     val targetState: TargetState = TargetState(),
     val timeline: List<ScanTimelineEvent> = emptyList(),
     val entityGraph: EntityGraph = EntityGraph(),
+    val targetPivot: TargetPivotResult? = null,
     val enrichments: List<PublicEnrichmentItem> = emptyList(),
     val dossiers: List<ProfileDossier> = emptyList(),
     val networkSignals: NetworkSignals = NetworkSignals(),
@@ -2945,6 +2978,235 @@ object OsintEngine {
         return findings.distinctBy { it.detail }
     }
 
+    fun extractTargetFingerprints(anchor: UsernameMatch): TargetFingerprints {
+        val meta = anchor.metadata
+        val displayName = (meta["display_name"] ?: meta["ld_name"]).orEmpty().trim()
+        val rawBio = (meta["bio"] ?: meta["ld_description"] ?: meta["og:description"] ?: meta["description"]).orEmpty().trim()
+        val bioClean = rawBio.replace(Regex("\\s+"), " ").trim()
+        val bioSnippet = if (bioClean.length >= 16) bioClean.take(70).trim() else ""
+        val avatarAHash = meta["avatar_ahash"].orEmpty().trim()
+        val avatarUrl = meta["avatar_url"].orEmpty().trim()
+
+        val links = linkedSetOf<String>()
+        listOf("external_website", "public_links", "ld_sameAs").forEach { key ->
+            meta[key]?.split(",")?.map { it.trim() }?.filter { it.startsWith("http://") || it.startsWith("https://") }
+                ?.forEach { links.add(it) }
+        }
+        urlRegexGlobal.findAll(bioClean).forEach { links.add(it.value.trim()) }
+
+        val emails = linkedSetOf<String>()
+        meta["public_mailto"]?.split(",")?.map { it.trim().lowercase(Locale.US) }
+            ?.filter { emailRegexGlobal.matches(it) }?.forEach { emails.add(it) }
+        emailRegexGlobal.findAll(bioClean).forEach { emails.add(it.value.lowercase(Locale.US)) }
+
+        val mentionRegex = Regex("""(?<![a-zA-Z0-9._-])@([a-zA-Z0-9._-]{2,32})""")
+        val anchorLow = anchor.handle.trim().lowercase(Locale.US)
+        val mentionedHandles = linkedSetOf<String>()
+        mentionRegex.findAll(bioClean).forEach { m ->
+            val h = m.groupValues[1].trim()
+            val hLow = h.lowercase(Locale.US)
+            if (hLow.isNotEmpty() && hLow != anchorLow && hLow !in reservedSocialSlugs) {
+                mentionedHandles.add(h)
+            }
+        }
+
+        return TargetFingerprints(
+            anchorPlatform = anchor.platform,
+            anchorHandle = anchor.handle,
+            anchorUrl = anchor.finalUrl,
+            displayName = displayName,
+            bioSnippet = bioSnippet,
+            avatarAHash = avatarAHash,
+            avatarUrl = avatarUrl,
+            links = links.toList(),
+            emails = emails.toList(),
+            mentionedHandles = mentionedHandles.toList()
+        )
+    }
+
+    fun scoreMatchAgainstAnchor(candidate: UsernameMatch, fp: TargetFingerprints): Pair<Int, List<String>> {
+        val meta = candidate.metadata
+        var score = 0
+        val reasons = mutableListOf<String>()
+
+        val anchorUrl = fp.anchorUrl.trim().lowercase(Locale.US).trimEnd('/')
+        val candUrl = candidate.finalUrl.trim().lowercase(Locale.US).trimEnd('/')
+
+        val candHash = meta["avatar_ahash"].orEmpty().trim()
+        if (fp.avatarAHash.isNotEmpty() && candHash.isNotEmpty()) {
+            val dist = hammingDistanceHex(fp.avatarAHash, candHash)
+            if (dist <= 4) {
+                score += 45
+                reasons.add("Matching avatar perceptual hash (aHash distance $dist, +45)")
+            } else if (dist <= 10) {
+                score += 20
+                reasons.add("Similar avatar perceptual hash (aHash distance $dist, +20)")
+            }
+        }
+
+        val candLinkBlob = listOfNotNull(
+            meta["public_links"],
+            meta["ld_sameAs"],
+            meta["external_website"],
+            meta["bio"],
+            meta["ld_description"]
+        ).joinToString(" ").lowercase(Locale.US)
+        if (anchorUrl.isNotEmpty() && candUrl != anchorUrl && anchorUrl in candLinkBlob) {
+            score += 35
+            reasons.add("Direct backlink to anchor ${fp.anchorUrl} (+35)")
+        }
+
+        val fpNormLinks = fp.links.map { normalizeWebsiteUrl(it) }.filter { it.isNotEmpty() }.toMutableSet()
+        if (anchorUrl.isNotEmpty()) fpNormLinks.remove(normalizeWebsiteUrl(anchorUrl))
+        val candNormLinks = buildSet {
+            listOf("public_links", "ld_sameAs", "external_website").forEach { k ->
+                meta[k]?.split(",")?.map { normalizeWebsiteUrl(it) }?.filter { it.isNotEmpty() }?.let { addAll(it) }
+            }
+            urlRegexGlobal.findAll(meta["bio"].orEmpty()).forEach { m ->
+                normalizeWebsiteUrl(m.value).takeIf { it.isNotEmpty() }?.let { add(it) }
+            }
+        }
+        val sharedLinks = (fpNormLinks intersect candNormLinks).sorted()
+        if (sharedLinks.isNotEmpty()) {
+            score += 25
+            reasons.add("Shared outbound link: ${sharedLinks.take(2).joinToString(", ")} (+25)")
+        }
+
+        val fpEmails = fp.emails.map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }.toSet()
+        val candEmails = buildSet {
+            meta["public_mailto"]?.split(",")?.map { it.trim().lowercase(Locale.US) }
+                ?.filter { emailRegexGlobal.matches(it) }?.let { addAll(it) }
+            emailRegexGlobal.findAll(meta["bio"].orEmpty()).forEach { add(it.value.lowercase(Locale.US)) }
+        }
+        val sharedEmails = (fpEmails intersect candEmails).sorted()
+        if (sharedEmails.isNotEmpty()) {
+            score += 40
+            reasons.add("Shared public email: ${sharedEmails.take(2).joinToString(", ")} (+40)")
+        }
+
+        val fpBio = fp.bioSnippet.trim().lowercase(Locale.US)
+        val candBio = (meta["bio"] ?: meta["ld_description"]).orEmpty().replace(Regex("\\s+"), " ").trim().lowercase(Locale.US)
+        if (fpBio.length >= 16 && candBio.length >= 16) {
+            val wordRegex = Regex("[a-z0-9]{3,}")
+            val fpWords = wordRegex.findAll(fpBio).map { it.value }.toSet()
+            val candWords = wordRegex.findAll(candBio).map { it.value }.toSet()
+            if (fpBio.take(28) in candBio || candBio.take(28) in fpBio || (fpWords intersect candWords).size >= 4) {
+                score += 25
+                reasons.add("Bio phrase overlap (+25)")
+            }
+        }
+
+        val fpName = fp.displayName.trim().lowercase(Locale.US)
+        val candName = (meta["display_name"] ?: meta["ld_name"]).orEmpty().trim().lowercase(Locale.US)
+        if (fpName.length >= 3 && candName == fpName) {
+            score += 15
+            reasons.add("Exact display name match '${fp.displayName}' (+15)")
+        }
+
+        return score.coerceAtMost(100) to reasons
+    }
+
+    private suspend fun runFingerprintGoogleDorks(
+        fp: TargetFingerprints,
+        keys: ApiKeysConfig
+    ): List<GoogleDorkResult> = withContext(Dispatchers.IO) {
+        if (keys.googleApiKey.isBlank() || keys.googleCx.isBlank()) return@withContext emptyList()
+        val queries = mutableListOf<Pair<String, String>>()
+        val handle = fp.anchorHandle.trim()
+        val displayName = fp.displayName.trim()
+        val bioSnippet = fp.bioSnippet.trim()
+
+        if (handle.isNotEmpty()) queries.add("Exact Handle Mention" to "\"$handle\"")
+        if (displayName.isNotEmpty() && handle.isNotEmpty() && !displayName.equals(handle, ignoreCase = true)) {
+            queries.add("Name + Handle" to "\"$displayName\" \"$handle\"")
+        }
+        if (bioSnippet.isNotEmpty()) queries.add("Bio Snippet" to "\"$bioSnippet\"")
+        fp.emails.take(2).forEach { em -> queries.add("Extracted Email" to "\"$em\"") }
+        if (queries.isEmpty()) return@withContext emptyList()
+
+        val results = mutableListOf<GoogleDorkResult>()
+        queries.forEach { (cat, query) ->
+            val url = "https://www.googleapis.com/customsearch/v1" +
+                "?key=${URLEncoder.encode(keys.googleApiKey.trim(), "UTF-8")}" +
+                "&cx=${URLEncoder.encode(keys.googleCx.trim(), "UTF-8")}" +
+                "&q=${URLEncoder.encode(query, "UTF-8")}&num=5"
+            fetchJson(url)?.optJSONArray("items")?.let { items ->
+                for (i in 0 until items.length()) {
+                    val item = items.optJSONObject(i) ?: continue
+                    results.add(
+                        GoogleDorkResult(
+                            category = cat,
+                            title = item.optString("title"),
+                            link = item.optString("link"),
+                            snippet = item.optString("snippet").replace("\n", " ").trim()
+                        )
+                    )
+                }
+            }
+        }
+        results
+    }
+
+    suspend fun pivotOnFingerprints(
+        context: Context?,
+        fingerprints: TargetFingerprints,
+        allCandidates: List<UsernameMatch>,
+        selectedCategory: String = "All",
+        keys: ApiKeysConfig = ApiKeysConfig()
+    ): TargetPivotResult = withContext(Dispatchers.IO) {
+        val anchorUrlNorm = fingerprints.anchorUrl.trim().lowercase(Locale.US).trimEnd('/')
+        val scoredMatches = allCandidates
+            .filter { it.status == "FOUND" }
+            .map { cand ->
+                val (sc, reasons) = scoreMatchAgainstAnchor(cand, fingerprints)
+                val isAnchor = cand.platform.equals(fingerprints.anchorPlatform, ignoreCase = true) &&
+                    cand.finalUrl.trim().lowercase(Locale.US).trimEnd('/') == anchorUrlNorm
+                ScoredPivotMatch(
+                    platform = cand.platform,
+                    username = cand.handle,
+                    finalUrl = cand.finalUrl,
+                    status = cand.status,
+                    matchScore = sc,
+                    matchReasons = reasons,
+                    isAnchor = isAnchor,
+                    checkedAtUtc = cand.checkedAtUtc.ifBlank { utcTimestampNow() },
+                    metadata = cand.metadata
+                )
+            }
+            .sortedWith(compareByDescending<ScoredPivotMatch> { it.isAnchor }.thenByDescending { it.matchScore })
+
+        val alreadyChecked = allCandidates.map { it.handle.trim().lowercase(Locale.US) }.toMutableSet()
+        if (fingerprints.anchorHandle.isNotBlank()) alreadyChecked.add(fingerprints.anchorHandle.trim().lowercase(Locale.US))
+
+        val secondaryHandles = fingerprints.mentionedHandles
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it.lowercase(Locale.US) !in alreadyChecked }
+            .distinctBy { it.lowercase(Locale.US) }
+            .take(3)
+
+        val secondaryRecon = if (secondaryHandles.isNotEmpty()) {
+            runUsernameRecon(
+                handles = secondaryHandles,
+                selectedCategory = selectedCategory,
+                extractMeta = true,
+                keys = keys,
+                context = context,
+                seedSources = secondaryHandles.associate { it.lowercase(Locale.US) to "pivoted" },
+                depth = 1
+            )
+        } else {
+            emptyList()
+        }
+
+        val fpDorks = runFingerprintGoogleDorks(fingerprints, keys)
+        TargetPivotResult(
+            fingerprints = fingerprints,
+            scoredMatches = scoredMatches,
+            secondaryHandleRecon = secondaryRecon,
+            fingerprintDorks = fpDorks
+        )
+    }
+
     fun toJsonReport(report: OsintReport): String {
         val root = JSONObject()
         val graph = if (report.entityGraph.accounts.isEmpty() && report.usernameMatches.any { it.status == "FOUND" }) {
@@ -3252,6 +3514,61 @@ object OsintEngine {
                 put("error", img.error)
             })
         }
+        report.targetPivot?.let { tp ->
+            root.put("target_pivot", JSONObject().apply {
+                put("fingerprints", JSONObject().apply {
+                    put("anchor_platform", tp.fingerprints.anchorPlatform)
+                    put("anchor_handle", tp.fingerprints.anchorHandle)
+                    put("anchor_url", tp.fingerprints.anchorUrl)
+                    put("display_name", tp.fingerprints.displayName)
+                    put("bio_snippet", tp.fingerprints.bioSnippet)
+                    put("avatar_ahash", tp.fingerprints.avatarAHash)
+                    put("avatar_url", tp.fingerprints.avatarUrl)
+                    put("links", JSONArray(tp.fingerprints.links))
+                    put("emails", JSONArray(tp.fingerprints.emails))
+                    put("mentioned_handles", JSONArray(tp.fingerprints.mentionedHandles))
+                })
+                put("scored_matches", JSONArray().apply {
+                    tp.scoredMatches.forEach { sm ->
+                        put(JSONObject().apply {
+                            put("platform", sm.platform)
+                            put("username", sm.username)
+                            put("final_url", sm.finalUrl)
+                            put("status", sm.status)
+                            put("match_score", sm.matchScore)
+                            put("match_reasons", JSONArray(sm.matchReasons))
+                            put("is_anchor", sm.isAnchor)
+                            put("checked_at_utc", sm.checkedAtUtc)
+                            put("metadata", JSONObject(sm.metadata))
+                        })
+                    }
+                })
+                put("secondary_handle_recon", JSONArray().apply {
+                    tp.secondaryHandleRecon.forEach { s ->
+                        put(JSONObject().apply {
+                            put("handle", s.handle)
+                            put("platform", s.platform)
+                            put("category", s.category)
+                            put("status", s.status)
+                            put("confidence", s.confidence)
+                            put("final_url", s.finalUrl)
+                            put("checked_at_utc", s.checkedAtUtc)
+                            put("metadata", JSONObject(s.metadata))
+                        })
+                    }
+                })
+                put("fingerprint_dorks", JSONArray().apply {
+                    tp.fingerprintDorks.forEach { d ->
+                        put(JSONObject().apply {
+                            put("category", d.category)
+                            put("title", d.title)
+                            put("link", d.link)
+                            put("snippet", d.snippet)
+                        })
+                    }
+                })
+            })
+        }
         return root.toString(2)
     }
 
@@ -3542,6 +3859,69 @@ object OsintEngine {
                 }
             }
 
+            val targetPivot = root.optJSONObject("target_pivot")?.let { tp ->
+                val fpObj = tp.optJSONObject("fingerprints")
+                val fp = TargetFingerprints(
+                    anchorPlatform = fpObj?.optString("anchor_platform").orEmpty(),
+                    anchorHandle = fpObj?.optString("anchor_handle").orEmpty(),
+                    anchorUrl = fpObj?.optString("anchor_url").orEmpty(),
+                    displayName = fpObj?.optString("display_name").orEmpty(),
+                    bioSnippet = fpObj?.optString("bio_snippet").orEmpty(),
+                    avatarAHash = fpObj?.optString("avatar_ahash").orEmpty(),
+                    avatarUrl = fpObj?.optString("avatar_url").orEmpty(),
+                    links = jsonArrayToStringList(fpObj?.optJSONArray("links")),
+                    emails = jsonArrayToStringList(fpObj?.optJSONArray("emails")),
+                    mentionedHandles = jsonArrayToStringList(fpObj?.optJSONArray("mentioned_handles"))
+                )
+                val scored = mutableListOf<ScoredPivotMatch>()
+                tp.optJSONArray("scored_matches")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        scored.add(
+                            ScoredPivotMatch(
+                                platform = o.optString("platform"),
+                                username = o.optString("username"),
+                                finalUrl = o.optString("final_url"),
+                                status = o.optString("status"),
+                                matchScore = o.optInt("match_score", 0),
+                                matchReasons = jsonArrayToStringList(o.optJSONArray("match_reasons")),
+                                isAnchor = o.optBoolean("is_anchor", false),
+                                checkedAtUtc = o.optString("checked_at_utc"),
+                                metadata = jsonToStringMap(o.optJSONObject("metadata"))
+                            )
+                        )
+                    }
+                }
+                val secRecon = mutableListOf<UsernameMatch>()
+                tp.optJSONArray("secondary_handle_recon")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val st = o.optString("status")
+                        secRecon.add(
+                            UsernameMatch(
+                                handle = o.optString("handle"),
+                                platform = o.optString("platform"),
+                                category = o.optString("category"),
+                                status = st,
+                                confidence = o.optString("confidence"),
+                                finalUrl = o.optString("final_url"),
+                                isFound = st == "FOUND",
+                                checkedAtUtc = o.optString("checked_at_utc"),
+                                metadata = jsonToStringMap(o.optJSONObject("metadata"))
+                            )
+                        )
+                    }
+                }
+                val fpDorks = mutableListOf<GoogleDorkResult>()
+                tp.optJSONArray("fingerprint_dorks")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        fpDorks.add(GoogleDorkResult(o.optString("category"), o.optString("title"), o.optString("link"), o.optString("snippet")))
+                    }
+                }
+                TargetPivotResult(fp, scored, secRecon, fpDorks)
+            }
+
             val baseReport = OsintReport(
                 targetLabel = target,
                 generatedAtUtc = root.optString("generated_at_utc"),
@@ -3551,6 +3931,7 @@ object OsintEngine {
                 candidateDecisions = decisions,
                 targetState = targetState,
                 timeline = timeline,
+                targetPivot = targetPivot,
                 enrichments = enrichments,
                 dossiers = dossiers,
                 networkSignals = signals,
@@ -3612,6 +3993,23 @@ object OsintEngine {
             "<tr><td>${htmlEscape(ev.timestampUtc)}</td><td>${htmlEscape(ev.stage)}</td><td>${htmlEscape(ev.detail)}</td></tr>"
         }
 
+        val pivotHtml = report.targetPivot?.let { tp ->
+            val rows = tp.scoredMatches.joinToString("") { sm ->
+                val badge = if (sm.isAnchor) "ANCHOR" else "${sm.matchScore}%"
+                val reasons = sm.matchReasons.joinToString("; ").ifBlank { "No shared fingerprints" }
+                "<tr><td>${htmlEscape(sm.platform)}</td><td>@${htmlEscape(sm.username)}</td><td>$badge</td>" +
+                    "<td>${htmlEscape(reasons)}</td><td><a href='${htmlEscape(sm.finalUrl)}'>${htmlEscape(sm.finalUrl)}</a></td>" +
+                    "<td>${htmlEscape(sm.checkedAtUtc)}</td></tr>"
+            }
+            """
+            <h3>Target-Lock Pivot Dossier (Anchor: ${htmlEscape(tp.fingerprints.anchorPlatform)} @${htmlEscape(tp.fingerprints.anchorHandle)})</h3>
+            <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;width:100%;">
+              <tr><th>Platform</th><th>Handle</th><th>Score</th><th>Match Reasons</th><th>Source URL</th><th>Timestamp</th></tr>
+              ${rows.ifBlank { "<tr><td colspan='6'>None</td></tr>" }}
+            </table>
+            """.trimIndent()
+        }.orEmpty()
+
         return """
             <html><body style="font-family:sans-serif;background:#0b1120;color:#e2e8f0;padding:16px;">
             <h2 style="color:#38bdf8;">Social OSINT Report: ${htmlEscape(report.targetLabel)}</h2>
@@ -3633,6 +4031,7 @@ object OsintEngine {
               <tr><th>Platform</th><th>Handle</th><th>Confidence</th><th>Source URL</th><th>Timestamp</th><th>Evidence</th></tr>
               ${foundRows.ifBlank { "<tr><td colspan='6'>None</td></tr>" }}
             </table>
+            $pivotHtml
             <h3>Needs Manual Review (INCONCLUSIVE — not counted as findings)</h3>
             <ul>${manualRows.ifBlank { "<li>None</li>" }}</ul>
             <h3>Scan Timeline</h3>
@@ -3710,6 +4109,25 @@ object OsintEngine {
                 appendLine("=== SCAN TIMELINE ===")
                 report.timeline.forEach { ev ->
                     appendLine("- [${ev.timestampUtc}] ${ev.stage}: ${ev.detail}")
+                }
+            }
+            report.targetPivot?.let { tp ->
+                appendLine()
+                appendLine("=== TARGET-LOCK PIVOT DOSSIER ===")
+                appendLine("Locked Anchor: ${tp.fingerprints.anchorPlatform} (@${tp.fingerprints.anchorHandle}) - ${tp.fingerprints.anchorUrl}")
+                tp.scoredMatches.forEach { sm ->
+                    val tag = if (sm.isAnchor) "ANCHOR" else "${sm.matchScore}%"
+                    appendLine("- ${sm.platform} (@${sm.username}) [$tag] | Source URL: ${sm.finalUrl} | Timestamp: ${sm.checkedAtUtc}")
+                    if (sm.matchReasons.isNotEmpty()) {
+                        appendLine("  Reasons: ${sm.matchReasons.joinToString("; ")}")
+                    }
+                }
+                val secFound = tp.secondaryHandleRecon.filter { it.status == "FOUND" }
+                if (secFound.isNotEmpty()) {
+                    appendLine("  Secondary @Handle Hits:")
+                    secFound.forEach { s ->
+                        appendLine("    * ${s.platform} (@${s.handle}): ${s.finalUrl}")
+                    }
                 }
             }
         }

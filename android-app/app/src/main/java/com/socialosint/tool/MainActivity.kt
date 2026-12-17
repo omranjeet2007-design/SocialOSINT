@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.CheckCircle
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.GpsFixed
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
@@ -150,6 +152,8 @@ fun OsintScreen() {
     var report by remember { mutableStateOf<OsintReport?>(null) }
 
     var isolatedWebUrl by remember { mutableStateOf<String?>(null) }
+    var previewMatch by remember { mutableStateOf<UsernameMatch?>(null) }
+    var lockFingerprintTarget by remember { mutableStateOf<TargetFingerprints?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
     var apiKeys by remember { mutableStateOf(OsintEngine.loadApiKeys(context)) }
     var apiKeysSavedBanner by remember { mutableStateOf(false) }
@@ -222,6 +226,196 @@ fun OsintScreen() {
             confirmButton = {
                 TextButton(onClick = { isolatedWebUrl = null }) {
                     Text("Close", color = AccentBlue)
+                }
+            }
+        )
+    }
+
+    if (previewMatch != null) {
+        val m = previewMatch!!
+        val dName = m.metadata["display_name"] ?: m.metadata["ld_name"] ?: m.handle
+        val bioTxt = m.metadata["bio"] ?: m.metadata["ld_description"] ?: ""
+        AlertDialog(
+            onDismissRequest = { previewMatch = null },
+            containerColor = CardBg,
+            title = { Text("${m.platform} (@${m.handle})", color = AccentBlue, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(dName, color = Color(0xFFE2E8F0), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(m.finalUrl, color = AccentBlue, fontSize = 12.sp)
+                    if (bioTxt.isNotBlank()) {
+                        Text(bioTxt, color = MutedText, fontSize = 12.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (m.status == "FOUND") {
+                        OutlinedButton(
+                            onClick = {
+                                previewMatch = null
+                                activeDossierPlatform = m.platform
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Badge, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Open Native Profile Dossier", color = AccentBlue, fontSize = 12.sp)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            previewMatch = null
+                            lockFingerprintTarget = OsintEngine.extractTargetFingerprints(m)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = FoundGreen, contentColor = AppBg)
+                    ) {
+                        Icon(Icons.Default.GpsFixed, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Lock & Trace Target", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            previewMatch = null
+                            isolatedWebUrl = m.finalUrl
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Open in Private Tab", color = AccentBlue, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { previewMatch = null }) {
+                    Text("Close", color = MutedText)
+                }
+            }
+        )
+    }
+
+    if (lockFingerprintTarget != null) {
+        val fp = lockFingerprintTarget!!
+        var useDisplayName by remember(fp) { mutableStateOf(fp.displayName.isNotBlank()) }
+        var useBioSnippet by remember(fp) { mutableStateOf(fp.bioSnippet.isNotBlank()) }
+        var useAvatarHash by remember(fp) { mutableStateOf(fp.avatarAHash.isNotBlank()) }
+        var selectedLinks by remember(fp) { mutableStateOf(fp.links.toSet()) }
+        var selectedEmails by remember(fp) { mutableStateOf(fp.emails.toSet()) }
+        var selectedHandles by remember(fp) { mutableStateOf(fp.mentionedHandles.toSet()) }
+
+        AlertDialog(
+            onDismissRequest = { lockFingerprintTarget = null },
+            containerColor = CardBg,
+            title = {
+                Text(
+                    "Lock & Trace: ${fp.anchorPlatform} (@${fp.anchorHandle})",
+                    color = FoundGreen,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Toggle fingerprints to include in the pivot scan:",
+                        color = MutedText,
+                        fontSize = 12.sp
+                    )
+                    if (fp.displayName.isNotBlank()) {
+                        FilterChip(
+                            selected = useDisplayName,
+                            onClick = { useDisplayName = !useDisplayName },
+                            label = { Text("Name: ${fp.displayName}", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                    }
+                    if (fp.bioSnippet.isNotBlank()) {
+                        FilterChip(
+                            selected = useBioSnippet,
+                            onClick = { useBioSnippet = !useBioSnippet },
+                            label = { Text("Bio: ${fp.bioSnippet.take(40)}...", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                    }
+                    if (fp.avatarAHash.isNotBlank()) {
+                        FilterChip(
+                            selected = useAvatarHash,
+                            onClick = { useAvatarHash = !useAvatarHash },
+                            label = { Text("Avatar aHash: ${fp.avatarAHash}", fontSize = 11.sp) }
+                        )
+                    }
+                    fp.links.forEach { link ->
+                        FilterChip(
+                            selected = link in selectedLinks,
+                            onClick = {
+                                selectedLinks = if (link in selectedLinks) selectedLinks - link else selectedLinks + link
+                            },
+                            label = { Text("Link: $link", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        )
+                    }
+                    fp.emails.forEach { em ->
+                        FilterChip(
+                            selected = em in selectedEmails,
+                            onClick = {
+                                selectedEmails = if (em in selectedEmails) selectedEmails - em else selectedEmails + em
+                            },
+                            label = { Text("Email: $em", fontSize = 11.sp) }
+                        )
+                    }
+                    fp.mentionedHandles.forEach { h ->
+                        FilterChip(
+                            selected = h in selectedHandles,
+                            onClick = {
+                                selectedHandles = if (h in selectedHandles) selectedHandles - h else selectedHandles + h
+                            },
+                            label = { Text("Mention: @$h", fontSize = 11.sp) }
+                        )
+                    }
+                    if (fp.displayName.isBlank() && fp.bioSnippet.isBlank() && fp.avatarAHash.isBlank() &&
+                        fp.links.isEmpty() && fp.emails.isEmpty() && fp.mentionedHandles.isEmpty()
+                    ) {
+                        Text("No extra metadata fingerprints extracted; pivot will still score handle matches and run handle dorks if configured.", color = MutedText, fontSize = 11.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val filteredFp = fp.copy(
+                            displayName = if (useDisplayName) fp.displayName else "",
+                            bioSnippet = if (useBioSnippet) fp.bioSnippet else "",
+                            avatarAHash = if (useAvatarHash) fp.avatarAHash else "",
+                            links = fp.links.filter { it in selectedLinks },
+                            emails = fp.emails.filter { it in selectedEmails },
+                            mentionedHandles = fp.mentionedHandles.filter { it in selectedHandles }
+                        )
+                        lockFingerprintTarget = null
+                        val current = report ?: return@Button
+                        isRunning = true
+                        scope.launch {
+                            val pivotRes = OsintEngine.pivotOnFingerprints(
+                                context = context,
+                                fingerprints = filteredFp,
+                                allCandidates = current.usernameMatches,
+                                selectedCategory = selectedCategory,
+                                keys = apiKeys
+                            )
+                            val nextTimeline = current.timeline + ScanTimelineEvent(
+                                OsintEngine.utcTimestampNow(),
+                                "target_lock_pivot",
+                                "Locked ${filteredFp.anchorPlatform} (@${filteredFp.anchorHandle}); scored ${pivotRes.scoredMatches.size} match(es)"
+                            )
+                            val updated = current.copy(targetPivot = pivotRes, timeline = nextTimeline)
+                            report = updated
+                            OsintEngine.saveScanToRoom(context, updated)
+                            isRunning = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = FoundGreen, contentColor = AppBg)
+                ) {
+                    Text("Run Target Pivot", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { lockFingerprintTarget = null }) {
+                    Text("Cancel", color = MutedText)
                 }
             }
         )
@@ -582,6 +776,8 @@ fun OsintScreen() {
                     onPickImage = { imagePicker.launch("image/*") },
                     onOpenDossier = { platform -> activeDossierPlatform = platform },
                     onOpenIsolatedUrl = { url -> isolatedWebUrl = url },
+                    onPreviewMatch = { m -> previewMatch = m },
+                    onLockTarget = { m -> lockFingerprintTarget = OsintEngine.extractTargetFingerprints(m) },
                     onCandidateDecision = { match, decision ->
                         val current = report ?: return@ReconTabContent
                         val updatedDecisions = current.candidateDecisions.toMutableMap()
@@ -731,6 +927,8 @@ private fun ReconTabContent(
     onPickImage: () -> Unit,
     onOpenDossier: (String) -> Unit,
     onOpenIsolatedUrl: (String) -> Unit,
+    onPreviewMatch: (UsernameMatch) -> Unit,
+    onLockTarget: (UsernameMatch) -> Unit,
     onCandidateDecision: (UsernameMatch, CandidateDecision) -> Unit,
     onConfirmAllCandidates: () -> Unit,
     onRunPivot: () -> Unit
@@ -1179,6 +1377,106 @@ private fun ReconTabContent(
             }
         }
 
+        report?.targetPivot?.let { tp ->
+            item {
+                SectionHeader("Target Pivot Dossier")
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = CardBg),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Locked Anchor: ${tp.fingerprints.anchorPlatform} (@${tp.fingerprints.anchorHandle})",
+                            color = FoundGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Text(tp.fingerprints.anchorUrl, color = AccentBlue, fontSize = 11.sp)
+                        tp.scoredMatches.forEach { sm ->
+                            val badgeColor = when {
+                                sm.isAnchor -> AccentBlue
+                                sm.matchScore >= 50 -> FoundGreen
+                                sm.matchScore >= 20 -> Color(0xFFFACC15)
+                                else -> MutedText
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(SubCardBg)
+                                    .clickable { onOpenDossier(sm.platform) }
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${sm.platform} (@${sm.username})",
+                                        color = Color(0xFFE2E8F0),
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Surface(
+                                        color = badgeColor.copy(alpha = 0.16f),
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.width(88.dp)
+                                    ) {
+                                        Text(
+                                            text = if (sm.isAnchor) "ANCHOR" else "${sm.matchScore}%",
+                                            color = badgeColor,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    sm.matchReasons.joinToString(" • ").ifBlank { "No shared fingerprints with anchor" },
+                                    color = MutedText,
+                                    fontSize = 11.sp
+                                )
+                                Text(sm.finalUrl, color = AccentBlue, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        val secFound = tp.secondaryHandleRecon.filter { it.status == "FOUND" }
+                        if (secFound.isNotEmpty()) {
+                            Text("Secondary @Handle Hits (${secFound.size}):", color = FoundGreen, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            secFound.forEach { s ->
+                                Text(
+                                    "• ${s.platform} (@${s.handle}): ${s.finalUrl}",
+                                    color = AccentBlue,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.clickable { onOpenIsolatedUrl(s.finalUrl) }
+                                )
+                            }
+                        }
+                        if (tp.fingerprintDorks.isNotEmpty()) {
+                            Text("Fingerprint Google Dorks (${tp.fingerprintDorks.size}):", color = FoundGreen, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            tp.fingerprintDorks.forEach { d ->
+                                Text(
+                                    "• [${d.category}] ${d.title}",
+                                    color = AccentBlue,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.clickable { onOpenIsolatedUrl(d.link) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         val allMatches = report?.usernameMatches.orEmpty()
         val foundMatches = allMatches.filter { it.status == "FOUND" }
         val inconclusiveMatches = allMatches.filter { it.status == "INCONCLUSIVE" || it.isInconclusive }
@@ -1232,7 +1530,8 @@ private fun ReconTabContent(
                     decision = decision,
                     onConfirm = { onCandidateDecision(item, CandidateDecision.CONFIRMED) },
                     onReject = { onCandidateDecision(item, CandidateDecision.REJECTED) },
-                    onOpenDossier = { onOpenDossier(item.platform) }
+                    onLockTarget = { onLockTarget(item) },
+                    onOpenPreview = { onPreviewMatch(item) }
                 )
             }
         }
@@ -1554,7 +1853,8 @@ private fun CandidateProfileCard(
     decision: CandidateDecision,
     onConfirm: () -> Unit,
     onReject: () -> Unit,
-    onOpenDossier: () -> Unit
+    onLockTarget: () -> Unit,
+    onOpenPreview: () -> Unit
 ) {
     val badgeColor = when {
         item.verificationState != "UNVERIFIED" -> FoundGreen
@@ -1574,7 +1874,7 @@ private fun CandidateProfileCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = if (decision == CandidateDecision.PENDING) CardBg else CardBg),
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth().clickable { onOpenDossier() }
+        modifier = Modifier.fillMaxWidth().clickable { onOpenPreview() }
     ) {
         Column(
             modifier = Modifier
@@ -1715,6 +2015,14 @@ private fun CandidateProfileCard(
                     Spacer(Modifier.width(4.dp))
                     Text("Not the target", fontSize = 11.sp, maxLines = 1)
                 }
+            }
+            OutlinedButton(
+                onClick = onLockTarget,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.GpsFixed, contentDescription = null, tint = AccentBlue, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Lock & Trace Target", color = AccentBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
             }
         }
     }

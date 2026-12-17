@@ -8,8 +8,8 @@ A **public data only** authorised OSINT reconnaissance toolkit with a **Python C
 
 ## Project Structure
 
-- `osint_tool.py` — Python CLI with interactive candidate selection, depth-2 pivoting, evidence-based confidence scoring, Rich console output/entity tree, and JSON/HTML reports (`reports/`).
-- `backend_api.py` — Flask API (`/health`, `/api/recon`) synced with the CLI's classification, pivoting, scoring, entity graph, and timeline pipeline.
+- `osint_tool.py` — Python CLI with interactive candidate selection, `--lock` Target-Lock fingerprint pivot, depth-2 pivoting, evidence-based confidence scoring, Rich console output/entity tree, and JSON/HTML reports (`reports/`).
+- `backend_api.py` — Flask API (`/health`, `/api/recon`, `/api/pivot`) synced with the CLI's classification, Target-Lock pivoting, scoring, entity graph, and timeline pipeline.
 - `sites.json` — Data-driven platform detection rules in a **WhatsMyName-compatible** schema (`uri_check`, `e_code`, `e_string`, `m_code`, `m_string`, `cat`, `valid`, plus `login_redirect_contains` and `scrape_disabled`).
 - `requirements.txt` — Python dependencies (`aiohttp`, `beautifulsoup4`, `Flask`, `phonenumbers`, `pillow`, `rich`).
 - `tests/` — Pytest unit tests and saved HTML/HTTP response fixtures (`tests/fixtures/`) covering classification rules, scoring/evidence, seed generation, candidate selection, pivoting, and API sync.
@@ -58,6 +58,7 @@ flowchart LR
 - **Data-Driven `sites.json` (WhatsMyName Compatible)**: Combines status codes, expected/missing body markers, and final redirect URLs, with polite per-host rate limiting and `Retry-After` `429`/`503` backoff.
 - **Interactive Candidate Selection & `Target` State**: Presents each `FOUND` profile as a candidate card (avatar, display name, bio snippet, link, platform). Only profiles confirmed via **"This is the target"** (Android) or the CLI numbered prompt (or `--yes-all`) populate the `Target` object and feed further pivoting.
 - **Depth-Limited Pivoting (Max Depth 2)**: Extracts usernames, emails, domains, and linked social URLs from confirmed profiles and GitHub public APIs (profile, blog, and public PushEvent/repo commit emails with optional `GITHUB_TOKEN`), deduplicating with a visited-set. Also derives `"generated"` candidate handles from email local parts, display names, and separator/digit variants.
+- **2-Stage Target-Lock Pivot (`--lock` / Android "Lock & Trace Target" / `POST /api/pivot`)**: Lock one specific `FOUND` profile as the anchor, extract its digital fingerprints (`display_name`, `bio_snippet`, `avatar_ahash`, outbound `links`, `emails`, `@mentioned_handles`), toggle fields in Android before pivoting, score all `FOUND` candidates (`0–100%`) with transparent match reasons (`+45`/`+20` avatar `aHash`, `+35` direct backlink, `+25` shared outbound link, `+40` shared email, `+25` bio overlap, `+15` display name), scan up to 3 bio `@handles`, and run optional Google Custom Search fingerprint dorks.
 - **Evidence-Based Confidence Scoring (`HIGH` / `MEDIUM` / `LOW`)**: Computes scores from corroborating evidence — matching avatar perceptual hash (`aHash`), shared bio text, shared website, shared display name, `rel="me"`, Keybase verified proofs, and direct cross-links — storing `(what matched, source URL, timestamp)` and displaying **"Why this match?"** on each card. `UNVERIFIED` is shown only when there is zero corroborating evidence.
 - **Enhanced Phone & Email Recon (Public Data Only)**:
   - **Phone**: E.164, international/national format, validity/possibility, region/geocoder, carrier, line type, timezones via `libphonenumber`, plus multi-format Google dork queries generated as **manual-review links** (no search-engine scraping).
@@ -90,7 +91,7 @@ flowchart LR
 ### Python CLI
 ```powershell
 pip install -r requirements.txt
-python osint_tool.py -u octocat --permutations --yes-all
+python osint_tool.py -u octocat --permutations --yes-all --lock
 python osint_tool.py -d example.com -e user@example.com
 python osint_tool.py -p +14155552671 --image photo.jpg
 ```

@@ -431,3 +431,105 @@ class TestCandidateSelectionPivotingAndReporting:
         assert "entity_graph" in data
         assert "timeline" in data
         assert len(data["entity_graph"]["phones"]) == 1
+
+
+class TestTargetLockPivot:
+    def test_extract_fingerprints_and_score_anchor(self):
+        anchor = {
+            "platform": "GitHub",
+            "username": "octocat",
+            "final_url": "https://github.com/octocat",
+            "status": "FOUND",
+            "metadata": {
+                "display_name": "The Octocat",
+                "bio": "Building open source tools @helper_dev https://octo.dev mailto:octo@octo.dev",
+                "avatar_ahash": "ff00ff00ff00ff00",
+                "avatar_url": "https://avatars.githubusercontent.com/u/583231?v=4",
+                "public_links": "https://octo.dev",
+                "public_mailto": "octocat@github.com",
+            },
+        }
+        fp = osint_tool.extract_target_fingerprints(anchor)
+        assert fp["anchor_platform"] == "GitHub"
+        assert fp["anchor_handle"] == "octocat"
+        assert fp["display_name"] == "The Octocat"
+        assert "https://octo.dev" in fp["links"]
+        assert "octocat@github.com" in fp["emails"]
+        assert "helper_dev" in fp["mentioned_handles"]
+        assert "octocat" not in fp["mentioned_handles"]
+
+        # Candidate with matching avatar (+45), backlink (+35), shared link (+25), shared email (+40), bio overlap (+25), display name (+15) -> capped at 100
+        strong_cand = {
+            "platform": "Dev.to",
+            "username": "octocat",
+            "final_url": "https://dev.to/octocat",
+            "status": "FOUND",
+            "metadata": {
+                "display_name": "The Octocat",
+                "bio": "Building open source tools https://github.com/octocat",
+                "avatar_ahash": "ff00ff00ff00ff01",
+                "external_website": "https://octo.dev",
+                "public_mailto": "octocat@github.com",
+            },
+        }
+        score, reasons = osint_tool.score_candidate_against_anchor(strong_cand, fp)
+        assert score == 100
+        assert len(reasons) >= 5
+
+    def test_pivot_on_fingerprints_and_api_pivot(self, monkeypatch):
+        async def fake_run_username_recon(usernames, sites, concurrency, timeout, extract_meta, proxy=None, seed_sources=None, depth=0, rate_limit_sec=1.0):
+            return [
+                {
+                    "username": u,
+                    "platform": "GitHub",
+                    "category": "Developer",
+                    "url": f"https://github.com/{u}",
+                    "final_url": f"https://github.com/{u}",
+                    "status": "FOUND",
+                    "confidence": "LOW",
+                    "metadata": {"display_name": "The Octocat"},
+                }
+                for u in usernames
+            ]
+
+        monkeypatch.setattr(osint_tool, "run_username_recon", fake_run_username_recon)
+
+        anchor = {
+            "platform": "Instagram",
+            "username": "octocat",
+            "final_url": "https://www.instagram.com/octocat/",
+            "status": "FOUND",
+            "metadata": {
+                "display_name": "The Octocat",
+                "bio": "Security researcher @sec_octo working on https://octo.dev",
+                "avatar_ahash": "00ff00ff00ff00ff",
+            },
+        }
+        candidates = [
+            anchor,
+            {
+                "platform": "GitHub",
+                "username": "octocat",
+                "final_url": "https://github.com/octocat",
+                "status": "FOUND",
+                "metadata": {
+                    "display_name": "The Octocat",
+                    "avatar_ahash": "00ff00ff00ff00ff",
+                    "external_website": "https://octo.dev",
+                },
+            },
+        ]
+        client = backend_api.app.test_client()
+        bad = client.post("/api/pivot", json={"anchor": {"platform": "GitHub"}})
+        assert bad.status_code == 400
+
+        ok = client.post("/api/pivot", json={"anchor": anchor, "candidates": candidates})
+        assert ok.status_code == 200
+        body = ok.get_json()
+        assert body["fingerprints"]["anchor_platform"] == "Instagram"
+        assert len(body["scored_matches"]) == 2
+        assert body["scored_matches"][0]["is_anchor"] is True
+        assert body["scored_matches"][1]["match_score"] >= 80
+        assert len(body["secondary_handle_recon"]) >= 1
+        assert body["secondary_handle_recon"][0]["username"] == "sec_octo"
+
