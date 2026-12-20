@@ -1,13 +1,17 @@
 import argparse
 import asyncio
+import csv
 import hashlib
 import html
 import json
 import os
 import random
 import re
+import time
 from datetime import datetime, timezone as dt_timezone
 from urllib.parse import quote_plus
+
+from holehe_engine.runner import run_account_checks
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -1087,6 +1091,19 @@ def compute_correlations(report: dict) -> list[dict]:
             "detail": f"GitHub profile links to X/Twitter handle @{gh['twitter_username']}.",
         })
 
+    # Correlate FOUND email-registered accounts with FOUND username profiles
+    reg_accounts = (report.get("email_recon") or {}).get("registered_accounts") or []
+    found_user_platforms = {item["platform"].strip().lower(): item["platform"] for item in found_items}
+    for acc in reg_accounts:
+        if acc.get("status") == "FOUND":
+            acc_name = str(acc.get("name", "")).strip()
+            if acc_name.lower() in found_user_platforms:
+                plat = found_user_platforms[acc_name.lower()]
+                correlations.append({
+                    "confidence": "MEDIUM",
+                    "detail": f"Email registered on {plat} and username profile found on {plat}.",
+                })
+
     return correlations
 
 
@@ -1167,7 +1184,7 @@ def run_phone_recon(raw_phone: str) -> dict:
         return {"error": str(exc)}
 
 
-def render_console_report(report: dict) -> None:
+def render_console_report(report: dict, accounts_only_used: bool = False) -> None:
     """Render reconnaissance results to the terminal using Rich tables."""
     user_results = report.get("username_recon", [])
     if user_results:
@@ -1243,6 +1260,53 @@ def render_console_report(report: dict) -> None:
                 em_table.add_row("HIBP Breaches", ", ".join(email_r["hibp_breaches"]) or "None")
         console.print(em_table)
 
+        reg_accounts = email_r.get("registered_accounts")
+        if reg_accounts is not None:
+            acc_table = Table(title="Registered Accounts (holehe-derived)")
+            acc_table.add_column("Site", style="bold")
+            acc_table.add_column("Category", style="cyan")
+            acc_table.add_column("Method")
+            acc_table.add_column("Status")
+            acc_table.add_column("Details")
+            for acc in reg_accounts:
+                st = acc.get("status", "ERROR")
+                if accounts_only_used and st != "FOUND":
+                    continue
+                style = {
+                    "FOUND": "green",
+                    "NOT_FOUND": "dim",
+                    "RATE_LIMITED": "yellow",
+                    "ERROR": "red",
+                }.get(st, "white")
+                details = []
+                if acc.get("emailrecovery"):
+                    details.append(f"Recovery: {acc['emailrecovery']}")
+                if acc.get("phoneNumber"):
+                    details.append(f"Phone: {acc['phoneNumber']}")
+                others = acc.get("others") or {}
+                if isinstance(others, dict):
+                    if others.get("FullName"):
+                        details.append(f"Name: {others['FullName']}")
+                    if others.get("Date, time of the creation"):
+                        details.append(f"Created: {others['Date, time of the creation']}")
+                    if st == "ERROR" and others.get("errorMessage"):
+                        details.append(str(others["errorMessage"])[:80])
+                acc_table.add_row(
+                    f"{acc.get('name', '')} ({acc.get('domain', '')})",
+                    acc.get("category", ""),
+                    acc.get("method", "other"),
+                    f"[{style}]{st}[/{style}]",
+                    " | ".join(details),
+                )
+            console.print(acc_table)
+            summary = email_r.get("registered_accounts_summary") or {}
+            if summary:
+                console.print(
+                    f"[cyan]{summary.get('checked', len(reg_accounts))} websites checked in {summary.get('seconds', 0)} seconds "
+                    f"(FOUND: {summary.get('found', 0)}, NOT_FOUND: {summary.get('not_found', 0)}, "
+                    f"RATE_LIMITED: {summary.get('rate_limited', 0)}, ERROR: {summary.get('errors', 0)})[/cyan]"
+                )
+
     exif = report.get("image_exif")
     if exif:
         ex_table = Table(title="Local Image EXIF Inspector")
@@ -1297,6 +1361,30 @@ def render_console_report(report: dict) -> None:
         console.print(phone_table)
 
 
+def export_accounts_csv(accounts: list[dict], base_json_path: str) -> str:
+    """Write registered account results to <report>_accounts.csv."""
+    csv_path = base_json_path.rsplit(".", 1)[0] + "_accounts.csv"
+    fieldnames = [
+        "name",
+        "domain",
+        "category",
+        "method",
+        "status",
+        "frequent_rate_limit",
+        "rateLimit",
+        "exists",
+        "emailrecovery",
+        "phoneNumber",
+        "others",
+    ]
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in accounts:
+            writer.writerow({k: row.get(k) for k in fieldnames})
+    return csv_path
+
+
 def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, str]:
     """Write JSON and HTML reports to the output directory."""
     os.makedirs(out_dir, exist_ok=True)
@@ -1331,6 +1419,31 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
     domain_json = esc(json.dumps(report.get("domain_recon") or {}, indent=2))
     email_json = esc(json.dumps(report.get("email_recon") or {}, indent=2))
     exif_json = esc(json.dumps(report.get("image_exif") or {}, indent=2))
+
+    reg_accounts = (report.get("email_recon") or {}).get("registered_accounts") or []
+    reg_sorted = sorted(
+        reg_accounts,
+        key=lambda a: (a.get("category", ""), 0 if a.get("status") == "FOUND" else 1, str(a.get("name", "")).lower()),
+    )
+    acc_rows = []
+    for acc in reg_sorted:
+        st = acc.get("status", "ERROR")
+        cls = "found" if st == "FOUND" else ("err" if st == "ERROR" else "muted")
+        acc_rows.append(
+            f"<tr>"
+            f"<td>{esc(str(acc.get('category', '')))}</td>"
+            f"<td>{esc(str(acc.get('name', '')))} ({esc(str(acc.get('domain', '')))})</td>"
+            f"<td>{esc(str(acc.get('method', 'other')))}</td>"
+            f"<td class='{cls}'>{esc(st)}</td>"
+            f"<td>{esc(str(acc.get('emailrecovery') or ''))} {esc(str(acc.get('phoneNumber') or ''))}</td>"
+            f"</tr>"
+        )
+    acc_section = (
+        "<section><h2>Registered Accounts (holehe-derived)</h2>"
+        "<table><thead><tr><th>Category</th><th>Site</th><th>Method</th><th>Status</th><th>Details</th></tr></thead>"
+        f"<tbody>{''.join(acc_rows) or '<tr><td colspan=\"5\" class=\"muted\">No registered-account checks run.</td></tr>'}</tbody>"
+        "</table></section>"
+    )
     corr_rows = "".join(
         f"<li><strong>[{esc(c['confidence'])}]</strong> {esc(c['detail'])}</li>"
         for c in report.get("correlations", [])
@@ -1392,6 +1505,7 @@ def export_reports(report: dict, target_label: str, out_dir: str) -> tuple[str, 
   <section><h2>Public API Enrichments</h2><pre>{enrich_json}</pre></section>
   <section><h2>Domain Recon</h2><pre>{domain_json}</pre></section>
   <section><h2>Email Recon</h2><pre>{email_json}</pre></section>
+  {acc_section}
   <section><h2>Local Image EXIF</h2><pre>{exif_json}</pre></section>
   <section><h2>Phone Reconnaissance</h2>{phone_block}</section>
 </body>
@@ -1418,6 +1532,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-t", "--timeout", type=int, default=12, help="HTTP request timeout in seconds (default: 12)")
     parser.add_argument("--proxy", default=None, help="Optional HTTP/SOCKS proxy URL (e.g., http://127.0.0.1:8080)")
     parser.add_argument("--hibp-key", default="", help="Optional Have I Been Pwned API key for email breach check")
+    parser.add_argument("--accounts", action="store_true", help="Run holehe-derived registered-account checks for -e email")
+    parser.add_argument("--accounts-only-used", action="store_true", help="Hide NOT_FOUND and ERROR rows in registered-account output")
+    parser.add_argument("--no-password-recovery", action="store_true", help="Skip password-recovery-based account checks")
+    parser.add_argument("--account-categories", default="", help="Comma-separated account check categories (e.g. forum,social_media)")
+    parser.add_argument("--accounts-csv", action="store_true", help="Export registered-account results to <report>_accounts.csv")
     parser.add_argument("--permutations", action="store_true", help="Also check common handle variations")
     parser.add_argument("--no-meta", action="store_true", help="Skip HTML metadata and public link extraction")
     parser.add_argument("--no-dorks", action="store_true", help="Skip Google Custom Search API dorks")
@@ -1426,6 +1545,10 @@ def parse_args() -> argparse.Namespace:
 
 
 async def async_main(args: argparse.Namespace) -> None:
+    if args.accounts and not args.email:
+        console.print("[red]Error: --accounts requires -e / --email to be specified.[/red]")
+        return
+
     if not any([args.username, args.phone, args.domain, args.email, args.ip, args.image]):
         console.print("[red]Provide at least one target (-u, -p, -d, -e, -i, or --image). Use --help for options.[/red]")
         return
@@ -1471,7 +1594,35 @@ async def async_main(args: argparse.Namespace) -> None:
     if args.email:
         target_parts.append(args.email)
         console.print(f"[cyan]Running public email recon for {args.email}...[/cyan]")
-        report["email_recon"] = await run_email_recon(args.email, args.timeout, hibp_key=args.hibp_key, proxy=args.proxy)
+        email_res = await run_email_recon(args.email, args.timeout, hibp_key=args.hibp_key, proxy=args.proxy)
+        if args.accounts and "error" not in email_res:
+            console.print(
+                "[yellow]Notice: Account checks contact each site's sign-up/login/password-reset endpoints. "
+                "Use only on email addresses you own or are explicitly authorised to test.[/yellow]"
+            )
+            cats = [c.strip() for c in args.account_categories.split(",") if c.strip()] if args.account_categories else None
+            t0 = time.monotonic()
+            acc_results = await run_account_checks(
+                email=args.email,
+                timeout=args.timeout,
+                concurrency=max(args.concurrency, 20),
+                proxy=args.proxy,
+                only_categories=cats,
+                no_password_recovery=args.no_password_recovery,
+            )
+            elapsed = round(time.monotonic() - t0, 2)
+            email_res["registered_accounts"] = acc_results
+            email_res["registered_accounts_summary"] = {
+                "checked": len(acc_results),
+                "found": sum(1 for r in acc_results if r.get("status") == "FOUND"),
+                "not_found": sum(1 for r in acc_results if r.get("status") == "NOT_FOUND"),
+                "rate_limited": sum(1 for r in acc_results if r.get("status") == "RATE_LIMITED"),
+                "errors": sum(1 for r in acc_results if r.get("status") == "ERROR"),
+                "seconds": elapsed,
+            }
+        report["email_recon"] = email_res
+        if args.username:
+            report["correlations"] = compute_correlations(report)
 
     if args.ip:
         target_parts.append(args.ip)
@@ -1495,12 +1646,16 @@ async def async_main(args: argparse.Namespace) -> None:
         if not args.no_dorks:
             report["google_dorks"].extend(await run_google_dorks(args.phone, is_phone=True, timeout=args.timeout, proxy=args.proxy))
 
-    render_console_report(report)
+    render_console_report(report, accounts_only_used=args.accounts_only_used)
 
     if not args.no_export:
         target_label = "_".join(target_parts)
         json_path, html_path = export_reports(report, target_label, args.output_dir)
         console.print(f"\n[green]Reports saved:[/green]\n  JSON: {json_path}\n  HTML: {html_path}")
+        reg_acc = (report.get("email_recon") or {}).get("registered_accounts")
+        if args.accounts_csv and reg_acc is not None:
+            csv_path = export_accounts_csv(reg_acc, json_path)
+            console.print(f"  CSV:  {csv_path}")
 
 
 def main() -> None:

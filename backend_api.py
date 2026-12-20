@@ -1,9 +1,11 @@
 import asyncio
 import os
+import time
 from datetime import datetime, timezone as dt_timezone
 from flask import Flask, jsonify, request
 
 import osint_tool
+from holehe_engine.runner import is_valid_email, list_modules_metadata, run_account_checks
 
 app = Flask(__name__)
 
@@ -11,6 +13,44 @@ app = Flask(__name__)
 @app.get("/health")
 def health():
     return jsonify({"status": "ok", "service": "SocialOsintTool Backend Proxy"})
+
+
+@app.get("/api/email-accounts/modules")
+def api_email_account_modules():
+    no_pr = request.args.get("no_password_recovery", "").lower() in ("1", "true", "yes")
+    return jsonify({"modules": list_modules_metadata(no_password_recovery=no_pr)})
+
+
+@app.post("/api/email-accounts")
+def api_email_accounts():
+    payload = request.get_json(silent=True) or {}
+    email = (payload.get("email") or "").strip()
+    if not email or not is_valid_email(email):
+        return jsonify({"error": "Invalid or missing email address."}), 400
+
+    no_pr = bool(payload.get("no_password_recovery", False))
+    cats = payload.get("account_categories") or None
+    timeout = int(payload.get("timeout", 10))
+
+    t0 = time.monotonic()
+    results = asyncio.run(
+        run_account_checks(
+            email=email,
+            timeout=timeout,
+            only_categories=cats,
+            no_password_recovery=no_pr,
+        )
+    )
+    elapsed = round(time.monotonic() - t0, 2)
+    summary = {
+        "checked": len(results),
+        "found": sum(1 for r in results if r.get("status") == "FOUND"),
+        "not_found": sum(1 for r in results if r.get("status") == "NOT_FOUND"),
+        "rate_limited": sum(1 for r in results if r.get("status") == "RATE_LIMITED"),
+        "errors": sum(1 for r in results if r.get("status") == "ERROR"),
+        "seconds": elapsed,
+    }
+    return jsonify({"summary": summary, "results": results})
 
 
 @app.post("/api/recon")
@@ -24,6 +64,9 @@ def api_recon():
     phone = (payload.get("phone") or "").strip()
     category = payload.get("category") or None
     use_perms = bool(payload.get("permutations", False))
+    run_accounts = bool(payload.get("accounts", False))
+    no_pr = bool(payload.get("no_password_recovery", False))
+    acc_cats = payload.get("account_categories") or None
 
     if not any([username, domain, email, ip, phone]):
         return jsonify({"error": "Provide at least one target: username, domain, email, ip, or phone."}), 400
@@ -52,7 +95,28 @@ def api_recon():
         if domain:
             report["domain_recon"] = await osint_tool.run_domain_recon(domain, 12)
         if email:
-            report["email_recon"] = await osint_tool.run_email_recon(email, 12)
+            email_res = await osint_tool.run_email_recon(email, 12)
+            if run_accounts and "error" not in email_res:
+                t0 = time.monotonic()
+                acc_results = await run_account_checks(
+                    email=email,
+                    timeout=10,
+                    only_categories=acc_cats,
+                    no_password_recovery=no_pr,
+                )
+                elapsed = round(time.monotonic() - t0, 2)
+                email_res["registered_accounts"] = acc_results
+                email_res["registered_accounts_summary"] = {
+                    "checked": len(acc_results),
+                    "found": sum(1 for r in acc_results if r.get("status") == "FOUND"),
+                    "not_found": sum(1 for r in acc_results if r.get("status") == "NOT_FOUND"),
+                    "rate_limited": sum(1 for r in acc_results if r.get("status") == "RATE_LIMITED"),
+                    "errors": sum(1 for r in acc_results if r.get("status") == "ERROR"),
+                    "seconds": elapsed,
+                }
+            report["email_recon"] = email_res
+            if username:
+                report["correlations"] = osint_tool.compute_correlations(report)
         if ip:
             report["ip_recon"] = await osint_tool.run_ip_recon(ip, 12)
         if phone:
