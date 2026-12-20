@@ -162,6 +162,7 @@ data class OsintReport(
     val correlations: List<CorrelationFinding> = emptyList(),
     val domainRecon: DomainReconResult? = null,
     val emailRecon: EmailReconResult? = null,
+    val accountChecks: List<AccountCheckResult> = emptyList(),
     val ipRecon: IpGeoResult? = null,
     val phoneMetadata: PhoneMetadata? = null,
     val googleDorks: List<GoogleDorkResult> = emptyList(),
@@ -989,6 +990,23 @@ object OsintEngine {
                 put("error", em.error)
             })
         }
+        if (report.accountChecks.isNotEmpty()) {
+            root.put("registered_accounts", JSONArray().apply {
+                report.accountChecks.forEach { acc ->
+                    put(JSONObject().apply {
+                        put("name", acc.name)
+                        put("domain", acc.domain)
+                        put("category", acc.category)
+                        put("method", acc.method)
+                        put("status", acc.status)
+                        put("emailRecovery", acc.emailRecovery)
+                        put("phoneNumber", acc.phoneNumber)
+                        acc.others?.let { put("others", JSONObject(it)) }
+                        put("errorMessage", acc.errorMessage)
+                    })
+                }
+            })
+        }
         if (report.googleDorks.isNotEmpty()) {
             root.put("google_dorks", JSONArray().apply {
                 report.googleDorks.forEach { d ->
@@ -1039,10 +1057,16 @@ object OsintEngine {
         val foundRows = report.usernameMatches.filter { it.isFound }.joinToString("") {
             "<li><b>${it.platform}</b> (${it.handle}): <a href='${it.finalUrl}'>${it.finalUrl}</a></li>"
         }
+        val accountRows = report.accountChecks.filter { it.status == "FOUND" }.joinToString("") { acc ->
+            val extras = listOfNotNull(acc.emailRecovery, acc.phoneNumber, acc.others?.values?.joinToString(" | "))
+                .joinToString(" • ")
+            "<li><b>${acc.name}</b> (${acc.domain}, ${acc.category}) ${if (extras.isNotEmpty()) "- $extras" else ""}</li>"
+        }
         return """
             <html><body style="font-family:sans-serif;background:#0b1120;color:#e2e8f0;padding:16px;">
             <h2 style="color:#38bdf8;">Social OSINT Report: ${report.targetLabel}</h2>
             <h3>Found Profiles</h3><ul>$foundRows</ul>
+            <h3>Registered Accounts (${report.accountChecks.count { it.status == "FOUND" }} found / ${report.accountChecks.size} checked)</h3><ul>$accountRows</ul>
             <h3>Raw JSON</h3><pre>${toJsonReport(report)}</pre>
             </body></html>
         """.trimIndent()
@@ -1164,6 +1188,7 @@ object OsintEngine {
             if (report.enrichments.isNotEmpty()) append(", ${report.enrichments.size} APIs")
             if (report.domainRecon != null) append(", domain")
             if (report.emailRecon != null) append(", email")
+            if (report.accountChecks.isNotEmpty()) append(", ${report.accountChecks.count { it.status == "FOUND" }}/${report.accountChecks.size} accounts")
             if (report.ipRecon != null) append(", IP")
             if (report.phoneMetadata != null) append(", phone")
             if (report.imageAnalysis != null) append(", photo AI")
@@ -1300,6 +1325,13 @@ object OsintEngine {
             }
         }
         results
+    }
+
+    fun hasAcceptedAccountCheckNotice(context: Context): Boolean =
+        getSecurePrefs(context).getBoolean("acceptedAccountNotice", false)
+
+    fun setAcceptedAccountCheckNotice(context: Context) {
+        getSecurePrefs(context).edit().putBoolean("acceptedAccountNotice", true).apply()
     }
 
     fun clearDossiers(context: Context) {

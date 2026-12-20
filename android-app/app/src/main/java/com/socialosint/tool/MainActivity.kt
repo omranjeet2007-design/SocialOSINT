@@ -80,6 +80,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -170,6 +171,12 @@ fun OsintScreen() {
     var phoneInput by remember { mutableStateOf("") }
     var domainInput by remember { mutableStateOf("") }
     var emailInput by remember { mutableStateOf("") }
+    var checkRegisteredAccounts by remember { mutableStateOf(false) }
+    var skipPasswordRecovery by remember { mutableStateOf(false) }
+    var showAccountNoticeDialog by remember { mutableStateOf(false) }
+    var accountProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var accountFilter by remember { mutableStateOf("Found") }
+    var activeScanJob by remember { mutableStateOf<Job?>(null) }
     var ipInput by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("All") }
     var usePermutations by remember { mutableStateOf(false) }
@@ -249,6 +256,38 @@ fun OsintScreen() {
                     TextButton(onClick = { availableUpdate = null }) {
                         Text("Later", color = MutedText)
                     }
+                }
+            }
+        )
+    }
+
+    if (showAccountNoticeDialog) {
+        AlertDialog(
+            onDismissRequest = { showAccountNoticeDialog = false },
+            containerColor = CardBg,
+            title = { Text("Authorisation Notice", color = AccentBlue) },
+            text = {
+                Text(
+                    "Account checks contact each site's sign-up/login/password-reset endpoints. Use only on email addresses you own or are explicitly authorised to test.",
+                    color = Color(0xFFE2E8F0),
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        OsintEngine.setAcceptedAccountCheckNotice(context)
+                        checkRegisteredAccounts = true
+                        showAccountNoticeDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = AppBg)
+                ) {
+                    Text("I Understand", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAccountNoticeDialog = false }) {
+                    Text("Cancel", color = MutedText)
                 }
             }
         )
@@ -592,6 +631,33 @@ fun OsintScreen() {
                         OsintField(usernameInput, { usernameInput = it }, "Username / Handle", "e.g. octocat")
                         OsintField(domainInput, { domainInput = it }, "Domain (DNS / RDAP / crt.sh)", "e.g. example.com")
                         OsintField(emailInput, { emailInput = it }, "Email (Gravatar / MX)", "e.g. user@example.com")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Check registered accounts (${HoleheEngine.modules.size} sites)", color = Color(0xFFE2E8F0), fontSize = 13.sp)
+                            Switch(
+                                checked = checkRegisteredAccounts,
+                                onCheckedChange = { want ->
+                                    if (want && !OsintEngine.hasAcceptedAccountCheckNotice(context)) {
+                                        showAccountNoticeDialog = true
+                                    } else {
+                                        checkRegisteredAccounts = want
+                                    }
+                                }
+                            )
+                        }
+                        if (checkRegisteredAccounts) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Skip password-recovery checks", color = MutedText, fontSize = 13.sp)
+                                Switch(checked = skipPasswordRecovery, onCheckedChange = { skipPasswordRecovery = it })
+                            }
+                        }
                         OsintField(ipInput, { ipInput = it }, "IPv4 Address (Geo / ASN)", "e.g. 8.8.8.8")
                         OsintField(phoneInput, { phoneInput = it }, "Phone Number (E.164)", "e.g. +919876543210")
 
@@ -637,38 +703,53 @@ fun OsintScreen() {
                                     if (u.isEmpty() && p.isEmpty() && d.isEmpty() && e.isEmpty() && ip.isEmpty()) return@Button
 
                                     isRunning = true
-                                    scope.launch {
-                                        val matches = if (u.isNotEmpty()) {
-                                            val handles = if (usePermutations) OsintEngine.generateVariants(u) else listOf(u)
-                                            OsintEngine.runUsernameRecon(handles, selectedCategory)
-                                        } else emptyList()
+                                    accountProgress = null
+                                    activeScanJob = scope.launch {
+                                        try {
+                                            val matches = if (u.isNotEmpty()) {
+                                                val handles = if (usePermutations) OsintEngine.generateVariants(u) else listOf(u)
+                                                OsintEngine.runUsernameRecon(handles, selectedCategory)
+                                            } else emptyList()
 
-                                        val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u, apiKeys) else emptyList()
-                                        val corrs = OsintEngine.computeCorrelations(matches, enrichments)
-                                        val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
-                                        val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e, apiKeys.hibpApiKey) else null
-                                        val ipRes = if (ip.isNotEmpty()) OsintEngine.lookupIpLocation(ip) else null
-                                        val phoneRes = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
-                                        val dorks = buildList {
-                                            if (u.isNotEmpty()) addAll(OsintEngine.runGoogleDorks(u, false, apiKeys.googleApiKey, apiKeys.googleCx))
-                                            if (p.isNotEmpty()) addAll(OsintEngine.runGoogleDorks(p, true, apiKeys.googleApiKey, apiKeys.googleCx))
+                                            val enrichments = if (u.isNotEmpty()) OsintEngine.fetchPublicEnrichments(u, apiKeys) else emptyList()
+                                            val corrs = OsintEngine.computeCorrelations(matches, enrichments)
+                                            val domRes = if (d.isNotEmpty()) OsintEngine.runDomainRecon(d) else null
+                                            val emailRes = if (e.isNotEmpty()) OsintEngine.runEmailRecon(e, apiKeys.hibpApiKey) else null
+                                            val accountChecks = if (e.isNotEmpty() && checkRegisteredAccounts && emailRes?.error == null) {
+                                                HoleheEngine.runAccountChecks(
+                                                    email = e,
+                                                    noPasswordRecovery = skipPasswordRecovery
+                                                ) { done, total ->
+                                                    accountProgress = done to total
+                                                }
+                                            } else emptyList()
+                                            val ipRes = if (ip.isNotEmpty()) OsintEngine.lookupIpLocation(ip) else null
+                                            val phoneRes = if (p.isNotEmpty()) OsintEngine.analyzePhone(p) else null
+                                            val dorks = buildList {
+                                                if (u.isNotEmpty()) addAll(OsintEngine.runGoogleDorks(u, false, apiKeys.googleApiKey, apiKeys.googleCx))
+                                                if (p.isNotEmpty()) addAll(OsintEngine.runGoogleDorks(p, true, apiKeys.googleApiKey, apiKeys.googleCx))
+                                            }
+
+                                            val label = listOf(u, d, e, ip, p).filter { it.isNotEmpty() }.joinToString(" | ")
+                                            val newReport = OsintReport(
+                                                targetLabel = label,
+                                                usernameMatches = matches,
+                                                enrichments = enrichments,
+                                                correlations = corrs,
+                                                domainRecon = domRes,
+                                                emailRecon = emailRes,
+                                                accountChecks = accountChecks,
+                                                ipRecon = ipRes,
+                                                phoneMetadata = phoneRes,
+                                                googleDorks = dorks
+                                            )
+                                            report = newReport
+                                            OsintEngine.saveDossier(context, newReport)
+                                        } finally {
+                                            isRunning = false
+                                            accountProgress = null
+                                            activeScanJob = null
                                         }
-
-                                        val label = listOf(u, d, e, ip, p).filter { it.isNotEmpty() }.joinToString(" | ")
-                                        val newReport = OsintReport(
-                                            targetLabel = label,
-                                            usernameMatches = matches,
-                                            enrichments = enrichments,
-                                            correlations = corrs,
-                                            domainRecon = domRes,
-                                            emailRecon = emailRes,
-                                            ipRecon = ipRes,
-                                            phoneMetadata = phoneRes,
-                                            googleDorks = dorks
-                                        )
-                                        report = newReport
-                                        OsintEngine.saveDossier(context, newReport)
-                                        isRunning = false
                                     }
                                 },
                                 enabled = !isRunning && listOf(usernameInput, phoneInput, domainInput, emailInput, ipInput).any { it.isNotBlank() },
@@ -691,6 +772,23 @@ fun OsintScreen() {
                                 Spacer(Modifier.width(4.dp))
                                 Text("Photo AI", color = AccentBlue)
                             }
+                        }
+
+                        accountProgress?.let { (done, total) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Checking accounts: $done / $total", color = AccentBlue, fontSize = 12.sp)
+                                TextButton(onClick = { activeScanJob?.cancel() }) {
+                                    Text("Cancel", color = ErrorRed, fontSize = 12.sp)
+                                }
+                            }
+                            LinearProgressIndicator(
+                                progress = { if (total > 0) done.toFloat() / total.toFloat() else 0f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }
@@ -840,6 +938,88 @@ fun OsintScreen() {
                     SectionHeader("${en.source} Public API")
                     InfoCard {
                         en.fields.forEach { (k, v) -> KeyValueRow(k, v) }
+                    }
+                }
+            }
+
+            val accList = report?.accountChecks.orEmpty()
+            if (accList.isNotEmpty()) {
+                val foundCnt = accList.count { it.status == "FOUND" }
+                val errCnt = accList.count { it.status == "ERROR" || it.status == "RATE_LIMITED" }
+                item {
+                    SectionHeader("Registered Accounts ($foundCnt found / ${accList.size} checked)")
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("Found", "All", "Errors").forEach { f ->
+                            FilterChip(
+                                selected = accountFilter == f,
+                                onClick = { accountFilter = f },
+                                label = { Text(f, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+                val filteredAcc = when (accountFilter) {
+                    "Found" -> accList.filter { it.status == "FOUND" }
+                    "Errors" -> accList.filter { it.status == "ERROR" || it.status == "RATE_LIMITED" }
+                    else -> accList
+                }
+                val grouped = filteredAcc.groupBy { it.category }.toSortedMap()
+                grouped.forEach { (cat, catItems) ->
+                    item {
+                        Text(
+                            cat.uppercase(),
+                            color = MutedText,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                    items(catItems) { acc ->
+                        val stColor = when (acc.status) {
+                            "FOUND" -> FoundGreen
+                            "RATE_LIMITED" -> Color(0xFFFACC15)
+                            "ERROR" -> ErrorRed
+                            else -> MutedText
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardBg),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                openIsolatedUrl(context, "https://${acc.domain}") { fallback ->
+                                    isolatedWebUrl = fallback
+                                }
+                            }
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("${acc.name} (${acc.domain})", fontWeight = FontWeight.Bold, color = Color(0xFFE2E8F0), fontSize = 13.sp)
+                                    Text(acc.status, color = stColor, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                }
+                                Text("Method: ${acc.method}", color = MutedText, fontSize = 11.sp)
+                                acc.emailRecovery?.let { Text("Recovery Email: $it", color = FoundGreen, fontSize = 12.sp) }
+                                acc.phoneNumber?.let { Text("Recovery Phone: $it", color = FoundGreen, fontSize = 12.sp) }
+                                acc.others?.forEach { (k, v) -> Text("$k: $v", color = FoundGreen, fontSize = 12.sp) }
+                                acc.errorMessage?.let { Text(it, color = ErrorRed, fontSize = 11.sp) }
+                            }
+                        }
+                    }
+                }
+                if (filteredAcc.isEmpty() && accountFilter == "Found") {
+                    item {
+                        InfoCard {
+                            Text("No registered accounts found (or switch filter to All / Errors).", color = MutedText, fontSize = 12.sp)
+                        }
+                    }
+                }
+                if (errCnt > 0 && accountFilter == "Found") {
+                    item {
+                        Text("$errCnt site(s) returned RATE_LIMITED or ERROR (tap Errors chip to inspect).", color = MutedText, fontSize = 11.sp)
                     }
                 }
             }
