@@ -1,29 +1,34 @@
-# SocialOsintTool
+# SocialOsintTool (v2.0.0)
 
-A **public-data-only** OSINT reconnaissance project with a **Python CLI**, a **Flask backend**, and a **native Android (Kotlin + Jetpack Compose) app**.
+A **public data only** authorised OSINT reconnaissance toolkit with a **Python CLI**, a **Flask backend API**, and a **native Android (Kotlin + Jetpack Compose) app**.
+
+> **Authorised Use Only:** Designed strictly for authorised cybersecurity assessments (with explicit target consent) or self-reconnaissance. First launch in the Android app displays a consent screen, and the CLI displays an authorised-use banner on every run.
 
 ---
 
 ## Project Structure
 
-- `osint_tool.py` — Python CLI for username, domain, email (including optional 123-site registered-account discovery), IP, phone, and local image EXIF recon, plus Rich tables and JSON/HTML/CSV report generation (`reports/`).
-- `backend_api.py` — Flask backend (`GET /health`, `POST /api/recon`, `POST /api/email-accounts`, `GET /api/email-accounts/modules`).
+- `osint_tool.py` — Python CLI with interactive candidate selection, `--lock` Target-Lock fingerprint pivot, depth-2 pivoting, optional 123-site registered-account checks (`--accounts`), evidence-based confidence scoring, Rich console output/entity tree, and JSON/HTML/CSV reports (`reports/`).
+- `backend_api.py` — Flask API (`/health`, `/api/recon`, `/api/pivot`, `/api/email-accounts`, `/api/email-accounts/modules`) synced with the CLI pipeline.
 - `holehe_engine/` — GPL-3.0-licensed port of all 123 `megadose/holehe` email registration modules across 23 categories.
+- `sites.json` — Data-driven platform detection rules in a **WhatsMyName-compatible** schema (`uri_check`, `e_code`, `e_string`, `m_code`, `m_string`, `cat`, `valid`, plus `login_redirect_contains` and `scrape_disabled`).
 - `requirements.txt` — Python dependencies (`aiohttp`, `beautifulsoup4`, `Flask`, `httpx`, `phonenumbers`, `pillow`, `rich`).
+- `tests/` — Unit tests covering classification rules, scoring/evidence, seed generation, candidate selection, pivoting, API sync, and the 123-module `holehe_engine` port.
 - `android-app/` — Native Android (Kotlin + Jetpack Compose, Material 3) app project:
+  - `app/src/main/assets/sites.json` — Bundled WhatsMyName-compatible platform rules.
   - `OsintEngine.kt` — Coroutines + OkHttp + Jsoup + `libphonenumber` + `ExifInterface` + ML Kit + EncryptedSharedPreferences + PDF export.
   - `HoleheEngine.kt` & `HoleheModules_*.kt` — Native Kotlin port of all 123 `holehe` modules.
-  - `MainActivity.kt` — Mobile UI with category chips, isolated private browser preview, target vault, PDF export, API keys settings, and registered-account checks.
-- `.github/workflows/build-apk.yml` — GitHub Actions workflow that compiles the APK and publishes a GitHub Release.
+  - `MainActivity.kt` — Authorised-use consent screen, candidate review cards, Target-Lock pivot, Entity Graph, Scan Timeline, Room history, API Keys settings, and registered-account checks.
+- `.github/workflows/build-apk.yml` — GitHub Actions workflow compiling `social-osint.apk` using JDK 17 and Gradle 8.7.
 
 ---
 
-## Supported Username Platforms (24 Built-In)
+## Supported Username Platforms (26 Built-In)
 
 | Category | Platforms |
 | --- | --- |
-| **Social (5)** | Instagram, Snapchat, Reddit, Bluesky, Pinterest |
-| **Developer (11)** | GitHub, GitLab, Dev.to, Keybase, PyPI, npm, DockerHub, CodePen, Kaggle, HuggingFace, HackerNews |
+| **Social (6)** | Instagram, Snapchat, Reddit, Bluesky, Pinterest, X (Twitter) |
+| **Developer (12)** | GitHub, GitLab, Dev.to, Keybase, PyPI, npm, DockerHub, CodePen, Kaggle, HuggingFace, HackerNews, LinkedIn |
 | **Creator (6)** | Medium, Linktree, Behance, Dribbble, SoundCloud, Patreon |
 | **Gaming (2)** | Steam, Twitch |
 
@@ -49,7 +54,7 @@ Integrated from [megadose/holehe](https://github.com/megadose/holehe) (GPL-3.0) 
 
 ## What It Can Do
 
-- **Public Username Recon**: Concurrently checks handles across 24 platforms with `Retry-After` backoff and signature validation (`og:title` / canonical URL).
+- **Public Username Recon & Pivoting**: Concurrently checks handles across 26 platforms with `Retry-After` backoff, signature validation, Target-Lock fingerprinting (`--lock`), and depth-2 pivoting.
 - **Registered Account Discovery**: Checks 123 sites for an email address (opt-in) in the CLI, Flask backend, and Android app.
 - **Public API Enrichments**: Queries unauthenticated/official public APIs for **GitHub**, **Keybase**, **Reddit**, **Bluesky**, **Dev.to**, **YouTube Data API v3**, and **Instagram Business Discovery**.
 - **Cross-Link Correlations**: Flags `HIGH` / `MEDIUM` confidence links across discovered profiles, bios, `rel="me"` / `sameAs` links, avatar perceptual hashes, and email-to-username platform matches.

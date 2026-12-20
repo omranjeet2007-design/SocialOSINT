@@ -1,0 +1,285 @@
+{
+  "license": ["MIT"],
+  "authors": ["SocialOSINT"],
+  "categories": ["Social", "Developer", "Creator", "Gaming"],
+  "sites": [
+    {
+      "name": "Instagram",
+      "uri_check": "https://www.instagram.com/{account}/",
+      "uri_pretty": "https://www.instagram.com/{account}/",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Sorry, this page isn't available.",
+      "login_redirect_contains": ["/accounts/login", "/challenge"],
+      "scrape_disabled": true,
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "Snapchat",
+      "uri_check": "https://www.snapchat.com/add/{account}",
+      "uri_pretty": "https://www.snapchat.com/add/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": ["Sorry, we couldn't find", "couldn't find"],
+      "login_redirect_contains": ["/accounts/login"],
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "Reddit",
+      "uri_check": "https://www.reddit.com/user/{account}",
+      "uri_pretty": "https://www.reddit.com/user/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": [
+        "Sorry, nobody on Reddit goes by that name.",
+        "nobody on reddit goes by that name"
+      ],
+      "login_redirect_contains": ["/login"],
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "X (Twitter)",
+      "uri_check": "https://x.com/{account}",
+      "uri_pretty": "https://x.com/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": [
+        "This account doesn't exist",
+        "This account doesn’t exist",
+        "Account suspended"
+      ],
+      "login_redirect_contains": ["/i/flow/login", "/login"],
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "LinkedIn",
+      "uri_check": "https://www.linkedin.com/in/{account}",
+      "uri_pretty": "https://www.linkedin.com/in/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "login_redirect_contains": ["/authwall", "/uas/login", "/login", "/checkpoint"],
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "Bluesky",
+      "uri_check": "https://bsky.app/profile/{account}.bsky.social",
+      "uri_pretty": "https://bsky.app/profile/{account}.bsky.social",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": ["Profile not found", "Account has been suspended"],
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "Pinterest",
+      "uri_check": "https://www.pinterest.com/{account}/",
+      "uri_pretty": "https://www.pinterest.com/{account}/",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": ["User not found", "Sorry, we couldn't find that page"],
+      "login_redirect_contains": ["/login"],
+      "cat": "Social",
+      "valid": true
+    },
+    {
+      "name": "GitHub",
+      "uri_check": "https://github.com/{account}",
+      "uri_pretty": "https://github.com/{account}",
+      "e_code": 200,
+      "e_string": "github.com/",
+      "m_code": 404,
+      "m_string": "Not Found",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "GitLab",
+      "uri_check": "https://gitlab.com/{account}",
+      "uri_pretty": "https://gitlab.com/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "The page could not be found",
+      "login_redirect_contains": ["/users/sign_in"],
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "Dev.to",
+      "uri_check": "https://dev.to/{account}",
+      "uri_pretty": "https://dev.to/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "This page does not exist",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "Keybase",
+      "uri_check": "https://keybase.io/{account}",
+      "uri_pretty": "https://keybase.io/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Not a valid Keybase username",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "PyPI",
+      "uri_check": "https://pypi.org/user/{account}/",
+      "uri_pretty": "https://pypi.org/user/{account}/",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "We looked everywhere but couldn't find this page",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "npm",
+      "uri_check": "https://www.npmjs.com/~{account}",
+      "uri_pretty": "https://www.npmjs.com/~{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Cannot find package",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "DockerHub",
+      "uri_check": "https://hub.docker.com/u/{account}",
+      "uri_pretty": "https://hub.docker.com/u/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Page Not Found",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "CodePen",
+      "uri_check": "https://codepen.io/{account}",
+      "uri_pretty": "https://codepen.io/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "This page doesn't exist",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "Kaggle",
+      "uri_check": "https://www.kaggle.com/{account}",
+      "uri_pretty": "https://www.kaggle.com/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "We can't find that page",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "HuggingFace",
+      "uri_check": "https://huggingface.co/{account}",
+      "uri_pretty": "https://huggingface.co/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Sorry, we can't find the page you are looking for",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "HackerNews",
+      "uri_check": "https://news.ycombinator.com/user?id={account}",
+      "uri_pretty": "https://news.ycombinator.com/user?id={account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "No such user.",
+      "cat": "Developer",
+      "valid": true
+    },
+    {
+      "name": "Medium",
+      "uri_check": "https://medium.com/@{account}",
+      "uri_pretty": "https://medium.com/@{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": ["PAGE NOT FOUND", "Out of nothing, something."],
+      "cat": "Creator",
+      "valid": true
+    },
+    {
+      "name": "Linktree",
+      "uri_check": "https://linktr.ee/{account}",
+      "uri_pretty": "https://linktr.ee/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": [
+        "The page you’re looking for doesn’t exist",
+        "The page you're looking for doesn't exist"
+      ],
+      "cat": "Creator",
+      "valid": true
+    },
+    {
+      "name": "Behance",
+      "uri_check": "https://www.behance.net/{account}",
+      "uri_pretty": "https://www.behance.net/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_strings": ["Oops! We can’t find that page", "Oops! We can't find that page"],
+      "cat": "Creator",
+      "valid": true
+    },
+    {
+      "name": "Dribbble",
+      "uri_check": "https://dribbble.com/{account}",
+      "uri_pretty": "https://dribbble.com/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Whoops, that page is gone.",
+      "cat": "Creator",
+      "valid": true
+    },
+    {
+      "name": "SoundCloud",
+      "uri_check": "https://soundcloud.com/{account}",
+      "uri_pretty": "https://soundcloud.com/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "We can't find that user.",
+      "cat": "Creator",
+      "valid": true
+    },
+    {
+      "name": "Patreon",
+      "uri_check": "https://www.patreon.com/{account}",
+      "uri_pretty": "https://www.patreon.com/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Page not found",
+      "cat": "Creator",
+      "valid": true
+    },
+    {
+      "name": "Steam",
+      "uri_check": "https://steamcommunity.com/id/{account}",
+      "uri_pretty": "https://steamcommunity.com/id/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "The specified profile could not be found.",
+      "cat": "Gaming",
+      "valid": true
+    },
+    {
+      "name": "Twitch",
+      "uri_check": "https://www.twitch.tv/{account}",
+      "uri_pretty": "https://www.twitch.tv/{account}",
+      "e_code": 200,
+      "m_code": 404,
+      "m_string": "Sorry. Unless you've got a time machine, that content is unavailable.",
+      "cat": "Gaming",
+      "valid": true
+    }
+  ]
+}
