@@ -1,0 +1,12 @@
+SocialOsintTool — Third-Party Notices
+
+This repository includes code derived from:
+
+- **holehe** (v1.61) by **megadose** (https://github.com/megadose/holehe)
+  Licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
+  See `THIRD_PARTY_LICENSES/holehe-GPL-3.0.md` for the full license text.
+
+Derived files:
+- `holehe_engine/**` (Python port of all 123 holehe site modules and runner)
+- `android-app/app/src/main/java/com/socialosint/tool/HoleheEngine.kt`
+- `android-app/app/src/main/java/com/socialosint/tool/HoleheModules_*.kt`

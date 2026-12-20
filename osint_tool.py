@@ -1659,6 +1659,8 @@ async def async_main(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    if os.name == "nt" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     args = parse_args()
     asyncio.run(async_main(args))
 
